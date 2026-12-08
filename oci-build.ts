@@ -141,6 +141,54 @@ function tailOf(text: string, lines = 25): string {
 		.join("\n");
 }
 
+/**
+ * Add owner read/write (and execute on directories) below `root`, ignoring
+ * errors (best effort). Needed because extracted OCI rootfs trees can contain
+ * read-only directories (e.g. Fedora's /etc/pki/ca-trust/extracted), which
+ * make plain `rm -r` fail with EACCES.
+ */
+async function chmodRecursiveWritable(root: string): Promise<void> {
+	let entries: import("node:fs").Dirent[];
+	try {
+		entries = await fs.readdir(root, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	try {
+		await fs.chmod(root, 0o700);
+	} catch {
+		// best effort
+	}
+	for (const entry of entries) {
+		const entryPath = path.join(root, entry.name);
+		try {
+			if (entry.isDirectory()) {
+				await chmodRecursiveWritable(entryPath);
+			} else {
+				await fs.chmod(entryPath, 0o600);
+			}
+		} catch {
+			// best effort
+		}
+	}
+}
+
+/**
+ * Remove a directory tree that may contain read-only directories or files
+ * (typical for extracted OCI rootfs trees). Retries with permissions fixed
+ * up when the plain remove fails.
+ */
+async function rmWithPerms(dir: string): Promise<void> {
+	try {
+		await fs.rm(dir, { recursive: true, force: true });
+		return;
+	} catch {
+		// fall through to the permission fixup
+	}
+	await chmodRecursiveWritable(dir);
+	await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
 /** Build the Dockerfile into a local OCI image and return its reference. */
 async function buildOciImage(
 	spec: OciImageSpec,
@@ -222,7 +270,17 @@ export async function ensureOciAssets(
 	const config = getDefaultBuildConfig();
 	config.arch = arch;
 	config.oci = { image: imageRef, runtime: spec.runtime, pullPolicy };
-	const { outputDir } = await buildAssets(config, { outputDir: assetDir });
-	log(`guest image ready: ${outputDir}`);
-	return { assetDir: outputDir, built: true, imageRef };
+	// Use our own work directory: gondolin's own cleanup (fs.rmSync on the
+	// temp dir) fails with EACCES on OCI rootfs trees containing read-only
+	// directories (e.g. Fedora's /etc/pki/ca-trust). With an explicit workDir
+	// gondolin leaves cleanup to us, and rmWithPerms handles the permissions.
+	const workDir = path.join(STORE_DIR, `work-${id}-${Date.now()}`);
+	await fs.mkdir(workDir, { recursive: true });
+	try {
+		const { outputDir } = await buildAssets(config, { outputDir: assetDir, workDir });
+		log(`guest image ready: ${outputDir}`);
+		return { assetDir: outputDir, built: true, imageRef };
+	} finally {
+		await rmWithPerms(workDir).catch(() => {});
+	}
 }
