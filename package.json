@@ -1,0 +1,38 @@
+{
+	"name": "pi-gondolin-oci",
+	"version": "0.1.0",
+	"description": "pi extension that sandboxes LLM coding agents inside a Gondolin micro-VM whose root filesystem comes from a Dockerfile or OCI image",
+	"license": "MIT",
+	"keywords": [
+		"pi-package",
+		"pi",
+		"gondolin",
+		"sandbox",
+		"vm",
+		"oci",
+		"dockerfile"
+	],
+	"files": [
+		"index.ts",
+		"oci-build.ts",
+		"README.md"
+	],
+	"type": "module",
+	"scripts": {
+		"clean": "echo 'nothing to clean'",
+		"build": "echo 'nothing to build'",
+		"check": "echo 'nothing to check'"
+	},
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*"
+	},
+	"dependencies": {
+		"@earendil-works/gondolin": "0.14.0",
+		"yaml": "^2.7.1"
+	}
+}

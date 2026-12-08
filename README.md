@@ -1,0 +1,128 @@
+# pi-gondolin-oci
+
+Sandbox pi coding agents inside a [Gondolin](https://github.com/earendil-works/gondolin)
+micro-VM whose **root filesystem comes from a Dockerfile** (or any OCI image),
+while keeping the full VM boundary.
+
+The Dockerfile is built with podman/docker on the host. Gondolin's image
+builder then wraps the exported rootfs with its Alpine-based boot layer
+(kernel + initramfs), producing a guest that runs your distro of choice
+(Fedora, Debian, ...) inside a real micro-VM. All pi built-in tools
+(`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`) and user `!`
+commands execute inside the VM; the host working directory is mounted at
+`/workspace` and writes through to the host.
+
+Based on [pi-gondolin-mount](https://github.com/abobco/pi-gondolin-mount);
+the apk toolchain image pipeline is replaced by the Dockerfile/OCI one.
+
+## Requirements (Fedora)
+
+```bash
+sudo dnf install podman cpio lz4 e2fsprogs nodejs
+```
+
+- **podman** (or docker): builds the Dockerfile and exports the rootfs.
+- **cpio**, **lz4**, **e2fsprogs** (`mke2fs`, `debugfs`): Gondolin image build.
+- QEMU is only needed when `/dev/kvm` is unavailable — with kvm, gondolin
+  uses libkrun (installed automatically with the npm package).
+- Node.js >= 22.19.
+
+## Install
+
+```bash
+cd ~/.pi/extensions/pi-gondolin-oci
+npm install --ignore-scripts
+```
+
+Run pi with the extension loaded:
+
+```bash
+pi -e ~/.pi/extensions/pi-gondolin-oci
+```
+
+(Or install it globally with `pi install` once published/copied to a repo.)
+
+## Usage
+
+Drop a `Dockerfile` (or `Containerfile`) in your project and start pi —
+that's it. On first start the image is built and the Gondolin guest assets
+are assembled (a few minutes, one-time); later sessions reuse the cache.
+
+The image must contain `/bin/sh` and ideally `bash`; everything else is up
+to you:
+
+```dockerfile
+FROM fedora:42
+RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
+```
+
+## Image source precedence
+
+1. `image:` in `pi-gondolin-mount-config.yml` — a prebuilt Gondolin asset
+   directory (escape hatch; used as-is)
+2. `GONDOLIN_OCI_IMAGE` env var — an existing OCI image reference
+   (e.g. `fedora:42`), pulled/exported by gondolin
+3. `GONDOLIN_DOCKERFILE` env var — build this Dockerfile
+4. `oci_image:` / `dockerfile:` in `pi-gondolin-mount-config.yml`
+5. `Dockerfile`, `Containerfile`, `.pi/Dockerfile` or `.pi/Containerfile`
+   in the working directory
+6. Nothing found → Gondolin's stock Alpine image, with a warning
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `GONDOLIN_DOCKERFILE` | Path to the Dockerfile to build |
+| `GONDOLIN_BUILD_CONTEXT` | Build context dir (default: the Dockerfile's dir) |
+| `GONDOLIN_OCI_IMAGE` | Use an existing OCI image reference instead of building |
+| `GONDOLIN_CONTAINER_RUNTIME` | `podman` or `docker` (default: auto-detect, podman first) |
+| `GONDOLIN_ARCH` | Target arch `x86_64`/`aarch64` (default: host arch) |
+| `GONDOLIN_FORCE_BUILD=1` | Rebuild the OCI image and guest assets, ignoring caches |
+| `GONDOLIN_GUEST_WORKSPACE` | Guest mount point for the workspace (default `/workspace`) |
+| `GONDOLIN_MOUNT_CONFIG` | Explicit mounts-config file path |
+
+## Config file
+
+The same `pi-gondolin-mount-config.yml` format as pi-gondolin-mount is
+supported (searched upwards from the working directory; defaults merge
+from `~/.pi/pi-gondolin-mount-config-default.yml`), with `mounts`,
+`workspace`, and the new image keys:
+
+```yaml
+# Any one of these selects the guest image:
+dockerfile: ./Dockerfile        # build this Dockerfile
+oci_image: fedora:42            # use this OCI image reference
+image: ./my-gondolin-assets     # prebuilt gondolin asset dir
+
+mounts:
+  - /home/me/large-dataset:/mnt/data:ro
+```
+
+The config file (and `Dockerfile`-selection metadata) is masked from the
+guest; the Dockerfile itself stays visible through the workspace mount.
+
+## Caching
+
+Built images and guest assets live in `~/.cache/gondolin/oci/`, keyed by a
+hash of the Dockerfile contents, context dir, runtime and arch. Editing the
+Dockerfile triggers a rebuild; changing only files it `COPY`s does **not** —
+set `GONDOLIN_FORCE_BUILD=1` for that (or to bust any cache).
+
+## Security notes
+
+- The VM boundary is real (libkrun/QEMU micro-VM): guest processes cannot
+  reach the host except through the mounted workspace and gondolin's
+  network policy.
+- Commands inside the VM inherit the pi process environment (same caveat
+  as the upstream gondolin extension): do not treat it as a credential
+  boundary for env-var-supplied keys.
+- The Dockerfile build runs on the **host** with your normal container
+  runtime privileges — only the resulting rootfs is untrusted-code
+  territory.
+
+## Limitations
+
+- Only the rootfs comes from the OCI image; kernel and initramfs are
+  always Alpine-built by gondolin's pipeline.
+- `packages:` from pi-gondolin-mount configs is not supported here (it
+  installs apk packages, which makes no sense on a non-Alpine rootfs).
