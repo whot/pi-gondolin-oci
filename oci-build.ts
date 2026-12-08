@@ -19,14 +19,16 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { promisify } from "node:util";
 import {
-	buildAssets,
 	getDefaultBuildConfig,
-	getDefaultArch,
+	serializeBuildConfig,
+	verifyAssets,
 	type Architecture,
 } from "@earendil-works/gondolin";
 
@@ -106,7 +108,7 @@ export function resolveArch(): Architecture {
 		}
 		return override;
 	}
-	return getDefaultArch();
+	return process.arch === "arm64" ? "aarch64" : "x86_64";
 }
 
 function ociPlatform(arch: string): string {
@@ -198,7 +200,7 @@ async function buildOciImage(
 	if (!spec.dockerfile) throw new Error("buildOciImage: spec.dockerfile is required");
 	const contextDir = spec.contextDir ?? path.dirname(spec.dockerfile);
 	const args = ["build", "--tag", tag];
-	if (spec.arch && spec.arch !== getDefaultArch()) {
+	if (spec.arch && spec.arch !== resolveArch()) {
 		// Cross-architecture builds need an explicit platform.
 		args.push("--platform", ociPlatform(spec.arch));
 	}
@@ -217,6 +219,84 @@ async function buildOciImage(
 		throw new Error(`${spec.runtime} build failed:\n${tailOf(detail)}`);
 	}
 	return tag;
+}
+
+/**
+ * Locate the gondolin CLI (dist/bin/gondolin.js) of the installed package.
+ *
+ * The build must run in a separate Node process: pi loads extensions
+ * through jiti, which can break gondolin's in-process detection of its own
+ * package version (used to resolve the prebuilt sandbox helper binaries),
+ * yielding "gondolin:0.0.0 not found in registry". The CLI runs as plain
+ * native ESM and resolves everything correctly.
+ */
+function resolveGondolinCli(): string {
+	const explicit = process.env.GONDOLIN_CLI_PATH?.trim();
+	if (explicit) {
+		if (fsSync.existsSync(explicit)) return explicit;
+		throw new Error(`GONDOLIN_CLI_PATH: "${explicit}" does not exist`);
+	}
+	try {
+		const req = createRequire(import.meta.url);
+		const pkgJson = req.resolve("@earendil-works/gondolin/package.json");
+		const cli = path.join(path.dirname(pkgJson), "dist", "bin", "gondolin.js");
+		if (fsSync.existsSync(cli)) return cli;
+	} catch {
+		// fall through to the error below
+	}
+	throw new Error(
+		"could not locate the gondolin CLI — run `npm install` in the pi-gondolin-oci extension directory, or set GONDOLIN_CLI_PATH to the gondolin CLI script",
+	);
+}
+
+async function runGondolinBuild(
+	configPath: string,
+	outputDir: string,
+	log: (line: string) => void,
+): Promise<{ ok: boolean; output: string }> {
+	const cli = resolveGondolinCli();
+	// Our own TMPDIR: gondolin's build creates a gondolin-build-* workdir
+	// there, and its own cleanup can fail with EACCES on OCI rootfs trees
+	// with read-only directories (e.g. Fedora). We clean it up ourselves.
+	const tmpDir = path.join(STORE_DIR, `tmp-${Date.now()}`);
+	await fs.mkdir(tmpDir, { recursive: true });
+	let output = "";
+	let ok = false;
+	try {
+		const proc = execFile(
+			process.execPath,
+			[cli, "build", "--config", configPath, "--output", outputDir],
+			{
+				env: { ...process.env, TMPDIR: tmpDir },
+				timeout: BUILD_TIMEOUT_MS,
+				maxBuffer: MAX_BUFFER,
+			},
+		);
+		proc.stdout?.on("data", (chunk: Buffer) => {
+			const text = chunk.toString("utf8");
+			output += text;
+			for (const line of text.split("\n")) {
+				const trimmed = line.trim();
+				if (trimmed) log(trimmed);
+			}
+		});
+		proc.stderr?.on("data", (chunk: Buffer) => {
+			const text = chunk.toString("utf8");
+			output += text;
+			for (const line of text.split("\n")) {
+				const trimmed = line.trim();
+				if (trimmed) log(trimmed);
+			}
+		});
+		const closePromise = new Promise<number | null>((resolve) => {
+			proc.on("close", (code) => resolve(code));
+		});
+		const exitCode = await closePromise;
+		ok = exitCode === 0;
+	} finally {
+		await rmWithPerms(tmpDir).catch(() => {});
+	}
+	return { ok, output };
 }
 
 /**
@@ -270,17 +350,27 @@ export async function ensureOciAssets(
 	const config = getDefaultBuildConfig();
 	config.arch = arch;
 	config.oci = { image: imageRef, runtime: spec.runtime, pullPolicy };
-	// Use our own work directory: gondolin's own cleanup (fs.rmSync on the
-	// temp dir) fails with EACCES on OCI rootfs trees containing read-only
-	// directories (e.g. Fedora's /etc/pki/ca-trust). With an explicit workDir
-	// gondolin leaves cleanup to us, and rmWithPerms handles the permissions.
-	const workDir = path.join(STORE_DIR, `work-${id}-${Date.now()}`);
-	await fs.mkdir(workDir, { recursive: true });
-	try {
-		const { outputDir } = await buildAssets(config, { outputDir: assetDir, workDir });
-		log(`guest image ready: ${outputDir}`);
-		return { assetDir: outputDir, built: true, imageRef };
-	} finally {
-		await rmWithPerms(workDir).catch(() => {});
+	// The build runs as a gondolin CLI subprocess (see runGondolinBuild):
+	// pi's jiti extension loader breaks gondolin's in-process package-version
+	// detection, which the sandbox-helper resolution depends on.
+	const configPath = path.join(STORE_DIR, `build-config-${id}.json`);
+	await fs.mkdir(STORE_DIR, { recursive: true });
+	await fs.writeFile(configPath, serializeBuildConfig(config), "utf8");
+	const { ok, output } = await runGondolinBuild(configPath, assetDir, log);
+	if (!ok) {
+		// gondolin's build can fail during temp-dir cleanup (EACCES on
+		// read-only directories in the extracted rootfs) *after* the assets
+		// were written. Accept the result when the output verifies.
+		const manifestExists = await fileExists(path.join(assetDir, "manifest.json"));
+		if (!manifestExists) {
+			throw new Error(`gondolin build failed:\n${tailOf(output)}`);
+		}
+		log("build reported an error after writing assets; verifying output");
+		if (!verifyAssets(assetDir)) {
+			throw new Error(`gondolin build failed and output did not verify:\n${tailOf(output)}`);
+		}
+		log("assets verified; ignoring the build's cleanup error");
 	}
+	log(`guest image ready: ${assetDir}`);
+	return { assetDir, built: true, imageRef };
 }

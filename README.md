@@ -80,6 +80,7 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 | `GONDOLIN_FORCE_BUILD=1` | Rebuild the OCI image and guest assets, ignoring caches |
 | `GONDOLIN_GUEST_WORKSPACE` | Guest mount point for the workspace (default `/workspace`) |
 | `GONDOLIN_MOUNT_CONFIG` | Explicit mounts-config file path |
+| `GONDOLIN_CLI_PATH` | Explicit path to the gondolin CLI script (auto-detected from the extension's node_modules normally) |
 
 ## Config file
 
