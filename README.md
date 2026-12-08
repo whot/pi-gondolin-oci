@@ -134,9 +134,13 @@ builds from distros with read-only directories (Fedora hits both via
 
 The extension applies idempotent in-place patches to its
 `node_modules/@earendil-works/gondolin` copy before running a build (see
-`patchGondolinDist` in `oci-build.ts`). They reapply automatically after
-`npm install` and are skipped with a warning if gondolin's code no longer
-matches (e.g. after a version bump — revisit the patches then).
+`patchGondolinDist` in `oci-build.ts`): the symlink relink, the workdir
+cleanup, and the tar extraction (the extracted rootfs is made
+owner-writable via `chmod -R u+w`, since Fedora keeps `/usr` read-only and
+that breaks every later build step writing into the tree). They reapply
+automatically after `npm install` and are skipped with a warning if
+gondolin's code no longer matches (e.g. after a version bump — revisit
+the patches then).
 
 ## Limitations
 

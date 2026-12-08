@@ -261,6 +261,11 @@ function resolveGondolinCli(): string {
  *  2. dist/src/build/index.js: the temp workdir cleanup rmSync fails with
  *     EACCES on read-only directories. Fix: retry after chmod u+rwX.
  *
+ *  3. dist/src/alpine/oci.js: distros that keep /usr read-only (Fedora:
+ *     mode 0555) break every build step writing into the extracted tree
+ *     (sandbox helper copies, /init, /boot removal). Fix: chmod -R u+w the
+ *     extracted rootfs right after tar extraction.
+ *
  * Patches are idempotent (skipped when the marker is present) and reapply
  * automatically after `npm install`.
  */
@@ -279,6 +284,25 @@ async function patchGondolinDist(pkgDir: string, log: (line: string) => void): P
 				'        fs.unlinkSync(linkPath);\n' +
 				'        fs.symlinkSync(normalizedTarget || ".", linkPath);\n' +
 				'        fs.chmodSync(__parent, __mode);',
+		},
+		{
+			file: path.join(pkgDir, "dist", "src", "alpine", "oci.js"),
+			find:
+				'        execFileSync("tar", ["-xf", tarPath, "-C", destDir], {\n' +
+				'            stdio: ["ignore", "pipe", "pipe"],\n' +
+				'            encoding: "utf8",\n' +
+				'        });\n' +
+				'        return;',
+			replace:
+				'        execFileSync("tar", ["-xf", tarPath, "-C", destDir], {\n' +
+				'            stdio: ["ignore", "pipe", "pipe"],\n' +
+				'            encoding: "utf8",\n' +
+				'        });\n' +
+				'        /* pi-gondolin-oci patch: distros with read-only directories (Fedora\n' +
+				'           keeps /usr at mode 0555) break every later build step that writes\n' +
+				'           into the extracted tree; make it owner-writable. */\n' +
+				'        execFileSync("chmod", ["-R", "u+w", destDir], { stdio: "ignore" });\n' +
+				'        return;',
 		},
 		{
 			file: path.join(pkgDir, "dist", "src", "build", "index.js"),
