@@ -121,6 +121,23 @@ set `GONDOLIN_FORCE_BUILD=1` for that (or to bust any cache).
   runtime privileges — only the resulting rootfs is untrusted-code
   territory.
 
+## Vendored gondolin patches
+
+The pinned gondolin dependency (0.14.0) has two bugs that break OCI
+builds from distros with read-only directories (Fedora hits both via
+`/etc/pki/ca-trust/extracted`):
+
+1. `hardenExtractedRootfs()` rewrites absolute symlinks but cannot unlink
+   them from read-only parent directories (EACCES).
+2. The build workdir cleanup `rmSync` fails with EACCES on read-only
+   directories.
+
+The extension applies idempotent in-place patches to its
+`node_modules/@earendil-works/gondolin` copy before running a build (see
+`patchGondolinDist` in `oci-build.ts`). They reapply automatically after
+`npm install` and are skipped with a warning if gondolin's code no longer
+matches (e.g. after a version bump — revisit the patches then).
+
 ## Limitations
 
 - Only the rootfs comes from the OCI image; kernel and initramfs are

@@ -249,12 +249,82 @@ function resolveGondolinCli(): string {
 	);
 }
 
+/**
+ * Runtime-patch our pinned gondolin copy (0.14.0) for OCI builds from
+ * distros with read-only directories (Fedora). Both bugs are upstream:
+ *
+ *  1. dist/src/alpine/rootfs.js: hardenExtractedRootfs() rewrites absolute
+ *     symlinks as relative, but Fedora's ca-trust directory-hash holds them
+ *     inside mode-0555 directories, so unlinkSync fails with EACCES. Fix:
+ *     make the parent dir writable around the unlink/relink, restore after.
+ *
+ *  2. dist/src/build/index.js: the temp workdir cleanup rmSync fails with
+ *     EACCES on read-only directories. Fix: retry after chmod u+rwX.
+ *
+ * Patches are idempotent (skipped when the marker is present) and reapply
+ * automatically after `npm install`.
+ */
+const GONDOLIN_PATCH_MARKER = "pi-gondolin-oci patch";
+
+async function patchGondolinDist(pkgDir: string, log: (line: string) => void): Promise<void> {
+	const targets: Array<{ file: string; find: string; replace: string }> = [
+		{
+			file: path.join(pkgDir, "dist", "src", "alpine", "rootfs.js"),
+			find: '        fs.unlinkSync(linkPath);\n        fs.symlinkSync(normalizedTarget || ".", linkPath);',
+			replace:
+				'        /* pi-gondolin-oci patch: parent dir can be read-only (Fedora ca-trust) */\n' +
+				'        const __parent = path.dirname(linkPath);\n' +
+				'        const __mode = fs.statSync(__parent).mode & 0o777;\n' +
+				'        fs.chmodSync(__parent, __mode | 0o200);\n' +
+				'        fs.unlinkSync(linkPath);\n' +
+				'        fs.symlinkSync(normalizedTarget || ".", linkPath);\n' +
+				'        fs.chmodSync(__parent, __mode);',
+		},
+		{
+			file: path.join(pkgDir, "dist", "src", "build", "index.js"),
+			find: '            fs.rmSync(workDir, { recursive: true, force: true });',
+			replace:
+				'            /* pi-gondolin-oci patch: tolerate read-only dirs in the workdir */\n' +
+				'            try { fs.rmSync(workDir, { recursive: true, force: true }); }\n' +
+				'            catch { (function chmodW(p) {\n' +
+				'                try { fs.chmodSync(p, (fs.statSync(p).mode & 0o777) | 0o300); } catch {}\n' +
+				'                try { for (const e of fs.readdirSync(p, { withFileTypes: true })) {\n' +
+				'                    const ep = p + "/" + e.name;\n' +
+				'                    if (e.isDirectory()) chmodW(ep);\n' +
+				'                    else { try { fs.chmodSync(ep, (fs.statSync(ep).mode & 0o777) | 0o200); } catch {} }\n' +
+				'                } } catch {}\n' +
+				'            })(workDir);\n' +
+				'            try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}\n' +
+				'            }',
+		},
+	];
+	for (const target of targets) {
+		let source: string;
+		try {
+			source = await fs.readFile(target.file, "utf8");
+		} catch {
+			log(`warning: cannot read ${path.basename(target.file)}; skipping gondolin patch`);
+			continue;
+		}
+		if (source.includes(GONDOLIN_PATCH_MARKER)) continue; // already patched
+		if (!source.includes(target.find)) {
+			log(`warning: patch site not found in ${path.basename(target.file)}; gondolin may have been updated`);
+			continue;
+		}
+		await fs.writeFile(target.file, source.replace(target.find, target.replace), "utf8");
+		log(`patched ${path.relative(pkgDir, target.file)} (read-only rootfs directories fix)`);
+	}
+}
+
 async function runGondolinBuild(
 	configPath: string,
 	outputDir: string,
 	log: (line: string) => void,
 ): Promise<{ ok: boolean; output: string }> {
 	const cli = resolveGondolinCli();
+	// Apply the Fedora read-only-directory fixes to our pinned gondolin copy
+	// before running the build (idempotent; see patchGondolinDist).
+	await patchGondolinDist(path.resolve(cli, "..", "..", ".."), log);
 	// Our own TMPDIR: gondolin's build creates a gondolin-build-* workdir
 	// there, and its own cleanup can fail with EACCES on OCI rootfs trees
 	// with read-only directories (e.g. Fedora). We clean it up ourselves.
