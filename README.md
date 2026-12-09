@@ -81,6 +81,9 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 | `GONDOLIN_GUEST_WORKSPACE` | Guest mount point for the workspace (default `/workspace`) |
 | `GONDOLIN_MOUNT_CONFIG` | Explicit mounts-config file path |
 | `GONDOLIN_CLI_PATH` | Explicit path to the gondolin CLI script (auto-detected from the extension's node_modules normally) |
+| `GONDOLIN_ROOTFS_SIZE` | Guest rootfs size, e.g. `2G` (default `2G`; also config key `rootfs_size`). Virtual size — the ext4 is sparsified after the build and sessions run on a copy-on-write overlay, so it costs little host disk |
+| `GONDOLIN_MEMORY` | Guest memory, e.g. `4G` (gondolin default `1G`) |
+| `GONDOLIN_CPUS` | Guest vCPU count (gondolin default `2`) |
 
 ## Config file
 
@@ -95,6 +98,8 @@ dockerfile: ./Dockerfile        # build this Dockerfile
 oci_image: fedora:42            # use this OCI image reference
 image: ./my-gondolin-assets     # prebuilt gondolin asset dir
 
+rootfs_size: 8G             # guest rootfs size (default 2G)
+
 mounts:
   - /home/me/large-dataset:/mnt/data:ro
 ```
@@ -108,6 +113,16 @@ Built images and guest assets live in `~/.cache/gondolin/oci/`, keyed by a
 hash of the Dockerfile contents, context dir, runtime and arch. Editing the
 Dockerfile triggers a rebuild; changing only files it `COPY`s does **not** —
 set `GONDOLIN_FORCE_BUILD=1` for that (or to bust any cache).
+
+## Disk space inside the guest
+
+The guest rootfs defaults to 2G (configurable via `GONDOLIN_ROOTFS_SIZE`
+or `rootfs_size`). It is per-session (copy-on-write overlay): changes
+outside `/workspace` are discarded when the VM stops. For anything
+disk-heavy — checkouts, build artifacts, package caches — use
+`/workspace`, which is the host working directory mounted through and has
+the host's full space. The ext4 asset is sparsified after the build, so a
+large configured size costs little on the host.
 
 ## Security notes
 

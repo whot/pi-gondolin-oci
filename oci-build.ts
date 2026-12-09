@@ -51,6 +51,9 @@ export interface OciImageSpec {
 	imageRef?: string;
 	/** Container runtime used for build and rootfs export. */
 	runtime: ContainerRuntime;
+	/** Rootfs image size in MB (virtual; the ext4 is sparse and the runtime
+	 *  overlay is copy-on-write, so this costs little host disk space). */
+	rootfsSizeMb?: number;
 	/** Target architecture; defaults to getDefaultArch(). */
 	arch?: Architecture;
 }
@@ -115,6 +118,21 @@ function ociPlatform(arch: string): string {
 	return arch === "aarch64" ? "linux/arm64" : "linux/amd64";
 }
 
+/**
+ * Parse a size string ("512M", "2G", "8192") into MB. Returns undefined for
+ * empty input; throws for anything unparseable.
+ */
+export function parseSizeMb(value: string, what: string): number | undefined {
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	const match = /^([0-9]+)([KkMmGgTt])?B?$/.exec(trimmed);
+	if (!match) throw new Error(`${what}: cannot parse size "${trimmed}" (expected e.g. "512M" or "2G")`);
+	const number = Number.parseInt(match[1]!, 10);
+	const unit = (match[2] ?? "M").toLowerCase();
+	const multiplier = unit === "k" ? 1 / 1024 : unit === "m" ? 1 : unit === "g" ? 1024 : 1024 * 1024;
+	return Math.max(1, Math.round(number * multiplier));
+}
+
 function specHash(spec: OciImageSpec, dockerfileContents: string): string {
 	const canonical = JSON.stringify({
 		dockerfile: spec.dockerfile ? { path: spec.dockerfile, contents: dockerfileContents } : undefined,
@@ -122,6 +140,7 @@ function specHash(spec: OciImageSpec, dockerfileContents: string): string {
 		imageRef: spec.imageRef,
 		runtime: spec.runtime,
 		arch: spec.arch,
+		rootfsSizeMb: spec.rootfsSizeMb,
 	});
 	return createHash("sha256").update(canonical).digest("hex").slice(0, 16);
 }
@@ -173,6 +192,44 @@ async function chmodRecursiveWritable(root: string): Promise<void> {
 			// best effort
 		}
 	}
+}
+
+/**
+ * Re-sparsify a (mostly zero) file such as the built rootfs.ext4. gondolin's
+ * asset copy materializes the holes mke2fs leaves (inode tables zero-filled
+ * by lazy_itable_init=0), so a multi-GB rootfs would occupy its full logical
+ * size in the host cache. GNU cp --sparse=always restores the holes; the
+ * file contents (and thus the manifest checksums) are unchanged.
+ */
+async function sparsifyFile(filePath: string, log: (line: string) => void): Promise<void> {
+	const tmpPath = `${filePath}.sparse`;
+	try {
+		const hashBefore = await hashFile(filePath);
+		await execFileAsync("cp", ["--sparse=always", filePath, tmpPath]);
+		// Content guard: only swap in the sparse copy when it hashes identically.
+		if ((await hashFile(tmpPath)) !== hashBefore) {
+			await fs.rm(tmpPath, { force: true });
+			log(`warning: sparsifying ${path.basename(filePath)} changed its content; keeping the original`);
+			return;
+		}
+		await fs.rename(tmpPath, filePath);
+	} catch (err) {
+		await fs.rm(tmpPath, { force: true });
+		log(`warning: could not sparsify ${path.basename(filePath)}: ${err instanceof Error ? err.message : err}`);
+	}
+}
+
+/** Streaming SHA-256 of a file. */
+async function hashFile(filePath: string): Promise<string> {
+	const { createHash } = await import("node:crypto");
+	const { createReadStream } = await import("node:fs");
+	return await new Promise((resolve, reject) => {
+		const hash = createHash("sha256");
+		const stream = createReadStream(filePath);
+		stream.on("data", (chunk) => hash.update(chunk));
+		stream.on("error", reject);
+		stream.on("end", () => resolve(hash.digest("hex")));
+	});
 }
 
 /**
@@ -490,6 +547,9 @@ export async function ensureOciAssets(
 	const config = getDefaultBuildConfig();
 	config.arch = arch;
 	config.oci = { image: imageRef, runtime: spec.runtime, pullPolicy };
+	if (spec.rootfsSizeMb) {
+		config.rootfs = { ...(config.rootfs ?? {}), sizeMb: spec.rootfsSizeMb };
+	}
 	// The build runs as a gondolin CLI subprocess (see runGondolinBuild):
 	// pi's jiti extension loader breaks gondolin's in-process package-version
 	// detection, which the sandbox-helper resolution depends on.
@@ -511,6 +571,9 @@ export async function ensureOciAssets(
 		}
 		log("assets verified; ignoring the build's cleanup error");
 	}
+	// Restore the holes mke2fs left (the asset copy materializes them), so a
+	// large rootfsSizeMb costs only its actual data on the host.
+	await sparsifyFile(path.join(assetDir, "rootfs.ext4"), log);
 	log(`guest image ready: ${assetDir}`);
 	return { assetDir, built: true, imageRef };
 }

@@ -44,6 +44,7 @@ import {
 import {
 	detectContainerRuntime,
 	ensureOciAssets,
+	parseSizeMb,
 	resolveArch,
 	type ContainerRuntime,
 	type OciAssetsResult,
@@ -110,6 +111,7 @@ interface ParsedMountsConfig {
 	image?: string;
 	dockerfile?: string;
 	ociImage?: string;
+	rootfsSize?: string;
 	errors: string[];
 }
 
@@ -122,6 +124,7 @@ async function parseMountsFile(
 	let image: string | undefined;
 	let dockerfile: string | undefined;
 	let ociImage: string | undefined;
+	let rootfsSize: string | undefined;
 
 	// Resolve the guest workspace path before parsing mounts — the overlap
 	// checks below and the VM workspace mount depend on it.
@@ -167,6 +170,7 @@ async function parseMountsFile(
 		if (rawDockerfile) dockerfile = resolveFromConfig(rawDockerfile);
 		const rawOciImage = readString("oci_image");
 		if (rawOciImage) ociImage = rawOciImage;
+		rootfsSize = readString("rootfs_size");
 
 		const rawWorkspace = obj.workspace;
 		if (rawWorkspace !== undefined && rawWorkspace !== null) {
@@ -258,6 +262,7 @@ async function parseMountsFile(
 		...(image !== undefined ? { image } : {}),
 		...(dockerfile !== undefined ? { dockerfile } : {}),
 		...(ociImage !== undefined ? { ociImage } : {}),
+		...(rootfsSize !== undefined ? { rootfsSize } : {}),
 	};
 }
 
@@ -287,6 +292,7 @@ async function loadMountsConfig(
 	image: string | undefined;
 	dockerfile: string | undefined;
 	ociImage: string | undefined;
+	rootfsSize: string | undefined;
 	configPath: string;
 	errors: string[];
 }> {
@@ -327,6 +333,7 @@ async function loadMountsConfig(
 		image: local.image ?? defaults.image,
 		dockerfile: local.dockerfile ?? defaults.dockerfile,
 		ociImage: local.ociImage ?? defaults.ociImage,
+		rootfsSize: local.rootfsSize ?? defaults.rootfsSize,
 		configPath: localConfigPath,
 		errors,
 	};
@@ -724,7 +731,7 @@ export default function (pi: ExtensionAPI) {
 
 		// Load additional mounts + image sources from ~/.pi/pi-gondolin-mount-config-default.yml
 		// and pi-gondolin-mount-config.yml (host read, masked from guest)
-		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, configPath, errors: mountErrors } =
+		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, rootfsSize: configRootfsSize, configPath, errors: mountErrors } =
 			await loadMountsConfig(localCwd);
 		additionalMounts = loadedMounts;
 		for (const err of mountErrors) {
@@ -779,14 +786,22 @@ export default function (pi: ExtensionAPI) {
 					);
 					break;
 				}
+				// Guest rootfs size: env var > config `rootfs_size` > 2G default.
+				// The ext4 asset is sparse and sessions run on a copy-on-write
+				// overlay, so a generous virtual size costs little host space.
+				const rootfsSizeMb = parseSizeMb(
+					process.env.GONDOLIN_ROOTFS_SIZE?.trim() || configRootfsSize || "2G",
+					"GONDOLIN_ROOTFS_SIZE",
+				);
 				const spec =
 					imageSource.kind === "oci-image"
-						? { imageRef: imageSource.ref, runtime, arch: resolveArch() }
+						? { imageRef: imageSource.ref, runtime, arch: resolveArch(), rootfsSizeMb }
 						: {
 								dockerfile: imageSource.path,
 								contextDir: imageSource.contextDir,
 								runtime,
 								arch: resolveArch(),
+								rootfsSizeMb,
 							};
 				try {
 					if (imageSource.kind === "dockerfile") {
@@ -828,6 +843,8 @@ export default function (pi: ExtensionAPI) {
 			sessionLabel: `pi ${path.basename(localCwd)}`,
 			vfs: { mounts },
 			...(imagePath ? { sandbox: { imagePath } } : {}),
+			...(process.env.GONDOLIN_MEMORY?.trim() ? { memory: process.env.GONDOLIN_MEMORY.trim() } : {}),
+			...(process.env.GONDOLIN_CPUS?.trim() ? { cpus: Number.parseInt(process.env.GONDOLIN_CPUS.trim(), 10) } : {}),
 		});
 		const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
 		shellPath = bashProbe.stdout.trim() || "/bin/sh";
