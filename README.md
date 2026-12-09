@@ -52,7 +52,7 @@ The image must contain `/bin/sh` and ideally `bash`; everything else is up
 to you:
 
 ```dockerfile
-FROM fedora:42
+FROM fedora:45
 RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 ```
 
@@ -70,20 +70,20 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 
 ## Environment variables
 
-| Variable | Meaning |
-|---|---|
-| `GONDOLIN_DOCKERFILE` | Path to the Dockerfile to build |
-| `GONDOLIN_BUILD_CONTEXT` | Build context dir (default: the Dockerfile's dir) |
-| `GONDOLIN_OCI_IMAGE` | Use an existing OCI image reference instead of building |
-| `GONDOLIN_CONTAINER_RUNTIME` | `podman` or `docker` (default: auto-detect, podman first) |
-| `GONDOLIN_ARCH` | Target arch `x86_64`/`aarch64` (default: host arch) |
-| `GONDOLIN_FORCE_BUILD=1` | Rebuild the OCI image and guest assets, ignoring caches |
-| `GONDOLIN_GUEST_WORKSPACE` | Guest mount point for the workspace (default `/workspace`) |
-| `GONDOLIN_MOUNT_CONFIG` | Explicit mounts-config file path |
-| `GONDOLIN_CLI_PATH` | Explicit path to the gondolin CLI script (auto-detected from the extension's node_modules normally) |
-| `GONDOLIN_ROOTFS_SIZE` | Guest rootfs size, e.g. `2G` (default `2G`; also config key `rootfs_size`). Virtual size — the ext4 is sparsified after the build and sessions run on a copy-on-write overlay, so it costs little host disk |
-| `GONDOLIN_MEMORY` | Guest memory, e.g. `4G` (gondolin default `1G`) |
-| `GONDOLIN_CPUS` | Guest vCPU count (gondolin default `2`) |
+| Variable                     | Meaning                                                                                                                                                                                                     |
+|------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `GONDOLIN_DOCKERFILE`        | Path to the Dockerfile to build                                                                                                                                                                             |
+| `GONDOLIN_BUILD_CONTEXT`     | Build context dir (default: the Dockerfile's dir)                                                                                                                                                           |
+| `GONDOLIN_OCI_IMAGE`         | Use an existing OCI image reference instead of building                                                                                                                                                     |
+| `GONDOLIN_CONTAINER_RUNTIME` | `podman` or `docker` (default: auto-detect, podman first)                                                                                                                                                   |
+| `GONDOLIN_ARCH`              | Target arch `x86_64`/`aarch64` (default: host arch)                                                                                                                                                         |
+| `GONDOLIN_FORCE_BUILD=1`     | Rebuild the OCI image and guest assets, ignoring caches                                                                                                                                                     |
+| `GONDOLIN_GUEST_WORKSPACE`   | Guest mount point for the workspace (default `/workspace`)                                                                                                                                                  |
+| `GONDOLIN_MOUNT_CONFIG`      | Explicit mounts-config file path                                                                                                                                                                            |
+| `GONDOLIN_CLI_PATH`          | Explicit path to the gondolin CLI script (auto-detected from the extension's node_modules normally)                                                                                                         |
+| `GONDOLIN_ROOTFS_SIZE`       | Guest rootfs size, e.g. `2G` (default `2G`; also config key `rootfs_size`). Virtual size: the ext4 is sparsified after the build and sessions run on a copy-on-write overlay, so it costs little host disk  |
+| `GONDOLIN_MEMORY`            | Guest memory, e.g. `4G` (gondolin default `1G`)                                                                                                                                                             |
+| `GONDOLIN_CPUS`              | Guest vCPU count (gondolin default `2`)                                                                                                                                                                     |
 
 ## Config file
 
