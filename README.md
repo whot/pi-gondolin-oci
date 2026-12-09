@@ -136,11 +136,16 @@ The extension applies idempotent in-place patches to its
 `node_modules/@earendil-works/gondolin` copy before running a build (see
 `patchGondolinDist` in `oci-build.ts`): the symlink relink, the workdir
 cleanup, and the tar extraction (the extracted rootfs is made
-owner-writable via `chmod -R u+w`, since Fedora keeps `/usr` read-only and
-that breaks every later build step writing into the tree). They reapply
-automatically after `npm install` and are skipped with a warning if
-gondolin's code no longer matches (e.g. after a version bump — revisit
-the patches then).
+owner-readable/writable via `chmod -R u+rw`, since Fedora keeps `/usr`
+read-only, breaking every later build step writing into the tree, and
+ships mode-0000 files like `/etc/gshadow` that keep mke2fs from reading
+them).
+
+A pristine copy of each patched file is kept alongside it
+(`<file>.pi-gondolin-orig`) so extension upgrades replace older patch
+versions cleanly. The patches reapply automatically after `npm install`
+and are skipped with a warning if gondolin's code no longer matches
+(e.g. after a version bump — revisit the patches then).
 
 ## Limitations
 

@@ -263,80 +263,126 @@ function resolveGondolinCli(): string {
  *
  *  3. dist/src/alpine/oci.js: distros that keep /usr read-only (Fedora:
  *     mode 0555) break every build step writing into the extracted tree
- *     (sandbox helper copies, /init, /boot removal). Fix: chmod -R u+w the
- *     extracted rootfs right after tar extraction.
+ *     (sandbox helper copies, /init, /boot removal), and mode-0000 files
+ *     like /etc/gshadow keep mke2fs from reading them. Fix: chmod -R u+rw
+ *     the extracted rootfs right after tar extraction.
  *
  * Patches are idempotent (skipped when the marker is present) and reapply
  * automatically after `npm install`.
  */
 const GONDOLIN_PATCH_MARKER = "pi-gondolin-oci patch";
 
+/**
+ * Patches applied to the pinned gondolin copy (0.14.0) for OCI builds from
+ * distros with restricted file modes (Fedora hits all of these):
+ *
+ *  1. dist/src/alpine/rootfs.js: hardenExtractedRootfs() rewrites absolute
+ *     symlinks as relative, but Fedora's ca-trust directory-hash holds them
+ *     inside mode-0555 directories, so unlinkSync fails with EACCES. Fix:
+ *     make the parent dir writable around the unlink/relink, restore after.
+ *
+ *  2. dist/src/build/index.js: the temp workdir cleanup rmSync fails with
+ *     EACCES on read-only directories. Fix: retry after chmod u+rwX.
+ *
+ *  3. dist/src/alpine/oci.js: distros that keep /usr read-only (Fedora:
+ *     mode 0555) break every build step writing into the extracted tree
+ *     (sandbox helper copies, /init, /boot removal), and mode-0000 files
+ *     like /etc/gshadow keep mke2fs from reading them. Fix: chmod -R u+rw
+ *     the extracted rootfs right after tar extraction.
+ */
+const GONDOLIN_PATCH_TARGETS: Array<{ file: string; find: string; replace: string }> = [
+	{
+		file: "alpine/rootfs.js",
+		find: '        fs.unlinkSync(linkPath);\n        fs.symlinkSync(normalizedTarget || ".", linkPath);',
+		replace:
+			'        /* pi-gondolin-oci patch: parent dir can be read-only (Fedora ca-trust) */\n' +
+			'        const __parent = path.dirname(linkPath);\n' +
+			'        const __mode = fs.statSync(__parent).mode & 0o777;\n' +
+			'        fs.chmodSync(__parent, __mode | 0o200);\n' +
+			'        fs.unlinkSync(linkPath);\n' +
+			'        fs.symlinkSync(normalizedTarget || ".", linkPath);\n' +
+			'        fs.chmodSync(__parent, __mode);',
+	},
+	{
+		file: "alpine/oci.js",
+		find:
+			'        execFileSync("tar", ["-xf", tarPath, "-C", destDir], {\n' +
+			'            stdio: ["ignore", "pipe", "pipe"],\n' +
+			'            encoding: "utf8",\n' +
+			'        });\n' +
+			'        return;',
+		replace:
+			'        execFileSync("tar", ["-xf", tarPath, "-C", destDir], {\n' +
+			'            stdio: ["ignore", "pipe", "pipe"],\n' +
+			'            encoding: "utf8",\n' +
+			'        });\n' +
+			'        /* pi-gondolin-oci patch: distros with restricted modes break later\n' +
+			'           build steps — read-only directories (Fedora keeps /usr at 0555)\n' +
+			'           block writes into the tree, and mode-0000 files like /etc/gshadow\n' +
+			'           block mke2fs from reading them; make everything owner-rw. */\n' +
+			'        execFileSync("chmod", ["-R", "u+rw", destDir], { stdio: "ignore" });\n' +
+			'        return;',
+	},
+	{
+		file: "build/index.js",
+		find: '            fs.rmSync(workDir, { recursive: true, force: true });',
+		replace:
+			'            /* pi-gondolin-oci patch: tolerate read-only dirs in the workdir */\n' +
+			'            try { fs.rmSync(workDir, { recursive: true, force: true }); }\n' +
+			'            catch { (function chmodW(p) {\n' +
+			'                try { fs.chmodSync(p, (fs.statSync(p).mode & 0o777) | 0o300); } catch {}\n' +
+			'                try { for (const e of fs.readdirSync(p, { withFileTypes: true })) {\n' +
+			'                    const ep = p + "/" + e.name;\n' +
+			'                    if (e.isDirectory()) chmodW(ep);\n' +
+			'                    else { try { fs.chmodSync(ep, (fs.statSync(ep).mode & 0o777) | 0o200); } catch {} }\n' +
+			'                } } catch {}\n' +
+			'            })(workDir);\n' +
+			'            try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}\n' +
+			'            }',
+	},
+];
+
+/**
+ * Apply GONDOLIN_PATCH_TARGETS to the pinned gondolin copy, upgrading
+ * patches from older extension versions when present. The first time a
+ * file is patched, a pristine copy is kept next to it
+ * (`<file>.pi-gondolin-orig`); later runs restore from that backup before
+ * applying the current patches, so patch updates replace older ones.
+ */
 async function patchGondolinDist(pkgDir: string, log: (line: string) => void): Promise<void> {
-	const targets: Array<{ file: string; find: string; replace: string }> = [
-		{
-			file: path.join(pkgDir, "dist", "src", "alpine", "rootfs.js"),
-			find: '        fs.unlinkSync(linkPath);\n        fs.symlinkSync(normalizedTarget || ".", linkPath);',
-			replace:
-				'        /* pi-gondolin-oci patch: parent dir can be read-only (Fedora ca-trust) */\n' +
-				'        const __parent = path.dirname(linkPath);\n' +
-				'        const __mode = fs.statSync(__parent).mode & 0o777;\n' +
-				'        fs.chmodSync(__parent, __mode | 0o200);\n' +
-				'        fs.unlinkSync(linkPath);\n' +
-				'        fs.symlinkSync(normalizedTarget || ".", linkPath);\n' +
-				'        fs.chmodSync(__parent, __mode);',
-		},
-		{
-			file: path.join(pkgDir, "dist", "src", "alpine", "oci.js"),
-			find:
-				'        execFileSync("tar", ["-xf", tarPath, "-C", destDir], {\n' +
-				'            stdio: ["ignore", "pipe", "pipe"],\n' +
-				'            encoding: "utf8",\n' +
-				'        });\n' +
-				'        return;',
-			replace:
-				'        execFileSync("tar", ["-xf", tarPath, "-C", destDir], {\n' +
-				'            stdio: ["ignore", "pipe", "pipe"],\n' +
-				'            encoding: "utf8",\n' +
-				'        });\n' +
-				'        /* pi-gondolin-oci patch: distros with read-only directories (Fedora\n' +
-				'           keeps /usr at mode 0555) break every later build step that writes\n' +
-				'           into the extracted tree; make it owner-writable. */\n' +
-				'        execFileSync("chmod", ["-R", "u+w", destDir], { stdio: "ignore" });\n' +
-				'        return;',
-		},
-		{
-			file: path.join(pkgDir, "dist", "src", "build", "index.js"),
-			find: '            fs.rmSync(workDir, { recursive: true, force: true });',
-			replace:
-				'            /* pi-gondolin-oci patch: tolerate read-only dirs in the workdir */\n' +
-				'            try { fs.rmSync(workDir, { recursive: true, force: true }); }\n' +
-				'            catch { (function chmodW(p) {\n' +
-				'                try { fs.chmodSync(p, (fs.statSync(p).mode & 0o777) | 0o300); } catch {}\n' +
-				'                try { for (const e of fs.readdirSync(p, { withFileTypes: true })) {\n' +
-				'                    const ep = p + "/" + e.name;\n' +
-				'                    if (e.isDirectory()) chmodW(ep);\n' +
-				'                    else { try { fs.chmodSync(ep, (fs.statSync(ep).mode & 0o777) | 0o200); } catch {} }\n' +
-				'                } } catch {}\n' +
-				'            })(workDir);\n' +
-				'            try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}\n' +
-				'            }',
-		},
-	];
-	for (const target of targets) {
-		let source: string;
+	for (const target of GONDOLIN_PATCH_TARGETS) {
+		const filePath = path.join(pkgDir, "dist", "src", target.file);
+		const backupPath = `${filePath}.pi-gondolin-orig`;
+		let pristine: string;
+		let current: string;
 		try {
-			source = await fs.readFile(target.file, "utf8");
+			current = await fs.readFile(filePath, "utf8");
 		} catch {
 			log(`warning: cannot read ${path.basename(target.file)}; skipping gondolin patch`);
 			continue;
 		}
-		if (source.includes(GONDOLIN_PATCH_MARKER)) continue; // already patched
-		if (!source.includes(target.find)) {
+		if (await fileExists(backupPath)) {
+			// A previous run patched (and backed up) this file: restore the
+			// pristine content so patch updates replace older versions.
+			pristine = await fs.readFile(backupPath, "utf8");
+		} else if (current.includes(GONDOLIN_PATCH_MARKER)) {
+			// Patched by an older extension version that kept no backup.
+			log(
+				`warning: ${path.basename(target.file)} carries an old pi-gondolin-oci patch without a backup; run \'npm ci\' in the extension directory to reset it`,
+			);
+			continue;
+		} else {
+			pristine = current;
+			await fs.writeFile(backupPath, pristine, "utf8");
+		}
+		if (!pristine.includes(target.find)) {
 			log(`warning: patch site not found in ${path.basename(target.file)}; gondolin may have been updated`);
 			continue;
 		}
-		await fs.writeFile(target.file, source.replace(target.find, target.replace), "utf8");
-		log(`patched ${path.relative(pkgDir, target.file)} (read-only rootfs directories fix)`);
+		const patched = pristine.replace(target.find, target.replace);
+		if (patched === current) continue; // already at the current patch version
+		await fs.writeFile(filePath, patched, "utf8");
+		log(`patched ${path.relative(pkgDir, target.file)} (restricted-mode rootfs fix)`);
 	}
 }
 
