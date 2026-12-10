@@ -12,8 +12,7 @@ builder then wraps the exported rootfs with its Alpine-based boot layer
 commands execute inside the VM; the host working directory is mounted at
 `/workspace` and writes through to the host.
 
-Based on [pi-gondolin-mount](https://github.com/abobco/pi-gondolin-mount);
-the apk toolchain image pipeline is replaced by the Dockerfile/OCI one.
+Based on [pi-gondolin-mount](https://github.com/abobco/pi-gondolin-mount).
 
 ## Requirements (Fedora)
 
@@ -59,12 +58,12 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 
 ## Image source precedence
 
-1. `image:` in `pi-gondolin-mount-config.yml` — a prebuilt Gondolin asset
+1. `image:` in the config file — a prebuilt Gondolin asset
    directory (escape hatch; used as-is)
 2. `GONDOLIN_OCI_IMAGE` env var — an existing OCI image reference
    (e.g. `fedora:42`), pulled/exported by gondolin
 3. `GONDOLIN_DOCKERFILE` env var — build this Dockerfile
-4. `oci_image:` / `dockerfile:` in `pi-gondolin-mount-config.yml`
+4. `oci_image:` / `dockerfile:` in the config file
 5. `Dockerfile`, `Containerfile`, `.pi/Dockerfile` or `.pi/Containerfile`
    in the working directory
 6. Nothing found → Gondolin's stock Alpine image, with a warning
@@ -88,10 +87,9 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 
 ## Config file
 
-The same `pi-gondolin-mount-config.yml` format as pi-gondolin-mount is
-supported (searched upwards from the working directory; defaults merge
-from `~/.pi/pi-gondolin-mount-config-default.yml`), with `mounts`,
-`workspace`, and the new image keys:
+Guest settings and extra mounts are configured in a `pi-gondolin-mount-config.yml`
+searched upwards from the working directory. Defaults that apply to every
+session merge from `~/.pi/pi-gondolin-mount-config-default.yml`:
 
 ```yaml
 # Any one of these selects the guest image:
@@ -130,9 +128,8 @@ large configured size costs little on the host.
 - The VM boundary is real (libkrun/QEMU micro-VM): guest processes cannot
   reach the host except through the mounted workspace and gondolin's
   network policy.
-- Commands inside the VM inherit the pi process environment (same caveat
-  as the upstream gondolin extension): do not treat it as a credential
-  boundary for env-var-supplied keys.
+- Commands inside the VM inherit the pi process environment: do not
+  treat it as a credential boundary for env-var-supplied keys.
 - The Dockerfile build runs on the **host** with your normal container
   runtime privileges — only the resulting rootfs is untrusted-code
   territory.
@@ -167,5 +164,3 @@ and are skipped with a warning if gondolin's code no longer matches
 
 - Only the rootfs comes from the OCI image; kernel and initramfs are
   always Alpine-built by gondolin's pipeline.
-- `packages:` from pi-gondolin-mount configs is not supported here (it
-  installs apk packages, which makes no sense on a non-Alpine rootfs).
