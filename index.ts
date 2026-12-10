@@ -8,15 +8,17 @@
  * Gondolin while running your distro of choice (Fedora, Debian, ...).
  *
  * The host working directory is mounted at /workspace in the guest via a
- * ShadowProvider that masks the pi-gondolin-mount-config.yml from the VM.
+ * ShadowProvider that masks the config file from the VM.
  * File changes under /workspace write through to the host; other guest
  * filesystem changes are isolated to the VM.
  *
- * Image source, in order of precedence:
- *   1. "image" in pi-gondolin-mount-config.yml (prebuilt gondolin asset dir)
+ * Project config is a "pi-gondolin-oci-config.yml" or
+ * ".pi-gondolin-oci/config.yml" in the working directory (or any parent); the
+ * closest directory wins. Image source, in order of precedence:
+ *   1. "image" in the project config (prebuilt gondolin asset dir)
  *   2. GONDOLIN_OCI_IMAGE env var — use an existing OCI image reference
  *   3. GONDOLIN_DOCKERFILE env var — build this Dockerfile
- *   4. "oci_image" / "dockerfile" in pi-gondolin-mount-config.yml
+ *   4. "oci_image" / "dockerfile" in the project config
  *   5. Dockerfile / Containerfile (or .pi/Dockerfile) in the working dir
  *   6. Gondolin's stock Alpine image (with a warning)
  *
@@ -78,17 +80,19 @@ import {
 let guestWorkspace = "/workspace";
 const DEFAULT_GREP_LIMIT = 100;
 
-const MOUNTS_CONFIG_FILENAME = "pi-gondolin-mount-config.yml";
+// Project-local config file candidates, in order (searched upwards from the
+// working directory; whichever exists first wins, closest directory first).
+const MOUNTS_CONFIG_CANDIDATES = ["pi-gondolin-oci-config.yml", ".pi-gondolin-oci/config.yml"];
 
 // Files masked from the VM filesystem (read from host before VM creation)
 const MASKED_GUEST_FILES = [
-	`/${MOUNTS_CONFIG_FILENAME}`,
+	...MOUNTS_CONFIG_CANDIDATES.map((name) => `/${name}`),
 	...(process.env.GONDOLIN_MOUNT_CONFIG?.trim()
 		? [`/${path.basename(process.env.GONDOLIN_MOUNT_CONFIG.trim())}`]
 		: []),
 ];
 
-// Additional mounts configured via pi-gondolin-mount-config.yml (read from host before VM creation, masked from guest)
+// Additional mounts configured via the config files (read from host before VM creation, masked from guest)
 interface MountEntry {
 	guestPath: string; // absolute guest path, e.g. "/mnt/data"
 	hostPath: string; // absolute host path, e.g. "/home/user/data"
@@ -272,18 +276,21 @@ async function parseMountsFile(
 	};
 }
 
-// Search pi-gondolin-mount-config.yml upwards from the given directory, returning
-// the first hit (closest to cwd wins). Returns undefined when there is none.
+// Search the config file candidates upwards from the given directory,
+// returning the first hit (closest directory wins; within a directory the
+// candidates are tried in order). Returns undefined when there is none.
 async function findMountsConfig(startDir: string): Promise<string | undefined> {
 	let dir = path.resolve(startDir);
 	for (;;) {
-		const candidate = path.join(dir, MOUNTS_CONFIG_FILENAME);
-		try {
-			await fs.access(candidate);
-			return candidate;
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-			// not present here, keep walking
+		for (const name of MOUNTS_CONFIG_CANDIDATES) {
+			const candidate = path.join(dir, name);
+			try {
+				await fs.access(candidate);
+				return candidate;
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+				// not present here, try the next candidate
+			}
 		}
 		const parent = path.dirname(dir);
 		if (parent === dir) return undefined; // reached filesystem root
@@ -317,12 +324,12 @@ async function loadMountsConfig(
 		localConfigPath = path.resolve(localCwd, envConfig);
 	} else {
 		try {
-			localConfigPath = (await findMountsConfig(localCwd)) ?? path.join(localCwd, MOUNTS_CONFIG_FILENAME);
+			localConfigPath = (await findMountsConfig(localCwd)) ?? path.join(localCwd, MOUNTS_CONFIG_CANDIDATES[0]);
 		} catch (err) {
 			// e.g. a config file exists but is not readable — surface it instead of
 			// silently using a config from further up the tree.
-			errors.push(`${localCwd}: error searching for ${MOUNTS_CONFIG_FILENAME}: ${(err as Error).message}`);
-			localConfigPath = path.join(localCwd, MOUNTS_CONFIG_FILENAME);
+			errors.push(`${localCwd}: error searching for a config file: ${(err as Error).message}`);
+			localConfigPath = path.join(localCwd, MOUNTS_CONFIG_CANDIDATES[0]);
 		}
 	}
 	const local = await parseMountsFile(localConfigPath, {

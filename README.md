@@ -87,9 +87,10 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 
 ## Config file
 
-Guest settings and extra mounts are configured in a `pi-gondolin-mount-config.yml`
-searched upwards from the working directory. Defaults that apply to every
-session merge from `$XDG_CONFIG_HOME/pi-gondolin-oci/default.yml`
+Guest settings and extra mounts are configured in a project config file —
+`pi-gondolin-oci-config.yml` or `.pi-gondolin-oci/config.yml`, whichever
+exists — searched upwards from the working directory. Defaults that apply
+to every session merge from `$XDG_CONFIG_HOME/pi-gondolin-oci/default.yml`
 (`~/.config/pi-gondolin-oci/default.yml` when `XDG_CONFIG_HOME` is unset):
 
 ```yaml
