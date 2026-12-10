@@ -110,8 +110,10 @@ guest; the Dockerfile itself stays visible through the workspace mount.
 
 ## Caching
 
-Built images and guest assets live in `~/.cache/gondolin/oci/`, keyed by a
-hash of the Dockerfile contents, context dir, runtime and arch. Editing the
+Built images and guest assets live in `~/.cache/gondolin/pi-gondolin-oci/`,
+keyed by a hash of the Dockerfile contents, context dir, runtime and arch.
+(Caches from older versions in `~/.cache/gondolin/oci/` are ignored.)
+Editing the
 Dockerfile triggers a rebuild; changing only files it `COPY`s does **not** —
 set `GONDOLIN_FORCE_BUILD=1` for that (or to bust any cache).
 

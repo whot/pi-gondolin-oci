@@ -9,7 +9,7 @@
  *      initramfs) and layers the exported OCI filesystem on top as the
  *      rootfs, producing an asset directory usable as `sandbox.imagePath`.
  *
- * Asset directories live in ~/.cache/gondolin/oci/, keyed by a content hash
+ * Asset directories live in ~/.cache/gondolin/pi-gondolin-oci/, keyed by a content hash
  * of the spec (dockerfile contents or image ref, context dir, runtime,
  * arch). Rebuilding the same spec is a cache hit unless
  * GONDOLIN_FORCE_BUILD=1 is set. Note the hash covers the Dockerfile text,
@@ -34,7 +34,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const STORE_DIR = path.join(os.homedir(), ".cache", "gondolin", "oci");
+const STORE_DIR = path.join(os.homedir(), ".cache", "gondolin", "pi-gondolin-oci");
 
 const BUILD_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_BUFFER = 64 * 1024 * 1024;
