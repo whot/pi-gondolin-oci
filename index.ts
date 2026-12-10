@@ -103,8 +103,14 @@ let activeImagePath: string | undefined;
 // OCI-rootfs image in use this session; undefined = none
 let activeOciImage: OciAssetsResult | undefined;
 
-// Default mounts merged into every session, from ~/.pi/pi-gondolin-mount-config-default.yml.
-const DEFAULT_MOUNTS_FILE = ".pi/pi-gondolin-mount-config-default.yml";
+// Default mounts merged into every session, from
+// $XDG_CONFIG_HOME/pi-gondolin-oci/default.yml (or ~/.config/... when
+// XDG_CONFIG_HOME is unset).
+const DEFAULT_MOUNTS_FILE = path.join(
+	process.env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), ".config"),
+	"pi-gondolin-oci",
+	"default.yml",
+);
 
 interface ParsedMountsConfig {
 	mounts: MountEntry[];
@@ -298,7 +304,10 @@ async function loadMountsConfig(
 }> {
 	const errors: string[] = [];
 	// Defaults first; local config overrides defaults on guest-path collisions.
-	const defaults = await parseMountsFile(path.join(os.homedir(), DEFAULT_MOUNTS_FILE), { allowOverlap: true });
+	// The default config lives at $XDG_CONFIG_HOME/pi-gondolin-oci/default.yml
+	// (~/.config/pi-gondolin-oci/default.yml when unset); the per-project config
+	// overrides it on guest-path collisions and wins for image sources.
+	const defaults = await parseMountsFile(DEFAULT_MOUNTS_FILE, { allowOverlap: true });
 	errors.push(...defaults.errors);
 	let localConfigPath: string;
 	// An explicit config file from the environment wins over the directory
@@ -729,8 +738,9 @@ export default function (pi: ExtensionAPI) {
 	async function startVm(ctx?: ExtensionContext): Promise<VM> {
 		ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: starting ${guestWorkspace}`));
 
-		// Load additional mounts + image sources from ~/.pi/pi-gondolin-mount-config-default.yml
-		// and pi-gondolin-mount-config.yml (host read, masked from guest)
+		// Load additional mounts + image sources from the default config
+		// ($XDG_CONFIG_HOME/pi-gondolin-oci/default.yml) and the per-project
+		// config (host read, masked from guest)
 		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, rootfsSize: configRootfsSize, configPath, errors: mountErrors } =
 			await loadMountsConfig(localCwd);
 		additionalMounts = loadedMounts;
