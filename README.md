@@ -82,8 +82,8 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 | `GONDOLIN_MOUNT_CONFIG`      | Explicit mounts-config file path                                                                                                                                                                            |
 | `GONDOLIN_CLI_PATH`          | Explicit path to the gondolin CLI script (auto-detected from the extension's node_modules normally)                                                                                                         |
 | `GONDOLIN_ROOTFS_SIZE`       | Guest rootfs size, e.g. `2G` (default `2G`; also config key `rootfs_size`). Virtual size: the ext4 is sparsified after the build and sessions run on a copy-on-write overlay, so it costs little host disk  |
-| `GONDOLIN_MEMORY`            | Guest memory, e.g. `4G` (gondolin default `1G`)                                                                                                                                                             |
-| `GONDOLIN_CPUS`              | Guest vCPU count (gondolin default `2`)                                                                                                                                                                     |
+| `GONDOLIN_MEMORY`            | Guest memory, e.g. `4G` (gondolin default `1G`; also config key `memory`, env var wins)                                                                                                                     |
+| `GONDOLIN_CPUS`              | Guest vCPU count (gondolin default `2`; also config key `cpus`, env var wins)                                                                                                                               |
 
 ## Config file
 
@@ -100,6 +100,8 @@ oci_image: fedora:42            # use this OCI image reference
 image: ./my-gondolin-assets     # prebuilt gondolin asset dir
 
 rootfs_size: 8G             # guest rootfs size (default 2G)
+memory: 4G                  # guest memory in qemu size syntax (gondolin default 1G)
+cpus: 4                     # guest vCPU count (gondolin default 2)
 
 mounts:
   - /home/me/large-dataset:/mnt/data:ro

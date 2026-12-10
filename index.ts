@@ -122,6 +122,8 @@ interface ParsedMountsConfig {
 	dockerfile?: string;
 	ociImage?: string;
 	rootfsSize?: string;
+	vmMemory?: string;
+	vmCpus?: number;
 	errors: string[];
 }
 
@@ -135,6 +137,8 @@ async function parseMountsFile(
 	let dockerfile: string | undefined;
 	let ociImage: string | undefined;
 	let rootfsSize: string | undefined;
+	let vmMemory: string | undefined;
+	let vmCpus: number | undefined;
 
 	// Resolve the guest workspace path before parsing mounts — the overlap
 	// checks below and the VM workspace mount depend on it.
@@ -181,6 +185,25 @@ async function parseMountsFile(
 		const rawOciImage = readString("oci_image");
 		if (rawOciImage) ociImage = rawOciImage;
 		rootfsSize = readString("rootfs_size");
+
+		// VM resources: memory in qemu size syntax, cpus as positive integer.
+		// Gondolin defaults to 1G/2, which is tight for large repositories.
+		const rawMemory = obj.memory;
+		if (rawMemory !== undefined && rawMemory !== null) {
+			if (typeof rawMemory !== "string" || rawMemory.trim() === "") {
+				errors.push(`${filePath}: "memory" must be a non-empty size string in qemu syntax (e.g. "4G")`);
+			} else {
+				vmMemory = rawMemory.trim();
+			}
+		}
+		const rawCpus = obj.cpus;
+		if (rawCpus !== undefined && rawCpus !== null) {
+			if (typeof rawCpus !== "number" || !Number.isInteger(rawCpus) || rawCpus < 1) {
+				errors.push(`${filePath}: "cpus" must be a positive integer`);
+			} else {
+				vmCpus = rawCpus;
+			}
+		}
 
 		const rawWorkspace = obj.workspace;
 		if (rawWorkspace !== undefined && rawWorkspace !== null) {
@@ -273,6 +296,8 @@ async function parseMountsFile(
 		...(dockerfile !== undefined ? { dockerfile } : {}),
 		...(ociImage !== undefined ? { ociImage } : {}),
 		...(rootfsSize !== undefined ? { rootfsSize } : {}),
+		...(vmMemory !== undefined ? { vmMemory } : {}),
+		...(vmCpus !== undefined ? { vmCpus } : {}),
 	};
 }
 
@@ -306,6 +331,8 @@ async function loadMountsConfig(
 	dockerfile: string | undefined;
 	ociImage: string | undefined;
 	rootfsSize: string | undefined;
+	vmMemory: string | undefined;
+	vmCpus: number | undefined;
 	configPath: string;
 	errors: string[];
 }> {
@@ -350,6 +377,10 @@ async function loadMountsConfig(
 		dockerfile: local.dockerfile ?? defaults.dockerfile,
 		ociImage: local.ociImage ?? defaults.ociImage,
 		rootfsSize: local.rootfsSize ?? defaults.rootfsSize,
+		// VM resources merge the same way; the session VM picks them up with
+		// the GONDOLIN_MEMORY/GONDOLIN_CPUS env vars taking precedence.
+		vmMemory: local.vmMemory ?? defaults.vmMemory,
+		vmCpus: local.vmCpus ?? defaults.vmCpus,
 		configPath: localConfigPath,
 		errors,
 	};
@@ -748,7 +779,7 @@ export default function (pi: ExtensionAPI) {
 		// Load additional mounts + image sources from the default config
 		// ($XDG_CONFIG_HOME/pi-gondolin-oci/default.yml) and the per-project
 		// config (host read, masked from guest)
-		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, rootfsSize: configRootfsSize, configPath, errors: mountErrors } =
+		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, rootfsSize: configRootfsSize, vmMemory: configMemory, vmCpus: configCpus, configPath, errors: mountErrors } =
 			await loadMountsConfig(localCwd);
 		additionalMounts = loadedMounts;
 		for (const err of mountErrors) {
@@ -856,12 +887,16 @@ export default function (pi: ExtensionAPI) {
 		// Track the asset directory in use for the status command (undefined = stock image)
 		activeImagePath = imagePath;
 
+		// VM resources: env var > config `memory`/`cpus` key > gondolin default
+		// (1G memory, 2 cpus). Keep Gondolin's default when nothing is set.
+		const memory = process.env.GONDOLIN_MEMORY?.trim() || configMemory;
+		const cpus = process.env.GONDOLIN_CPUS?.trim() ? Number.parseInt(process.env.GONDOLIN_CPUS.trim(), 10) : configCpus;
 		const created = await VM.create({
 			sessionLabel: `pi ${path.basename(localCwd)}`,
 			vfs: { mounts },
 			...(imagePath ? { sandbox: { imagePath } } : {}),
-			...(process.env.GONDOLIN_MEMORY?.trim() ? { memory: process.env.GONDOLIN_MEMORY.trim() } : {}),
-			...(process.env.GONDOLIN_CPUS?.trim() ? { cpus: Number.parseInt(process.env.GONDOLIN_CPUS.trim(), 10) } : {}),
+			...(memory ? { memory } : {}),
+			...(cpus ? { cpus } : {}),
 		});
 		const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
 		shellPath = bashProbe.stdout.trim() || "/bin/sh";
