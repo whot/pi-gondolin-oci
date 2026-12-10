@@ -15,6 +15,7 @@
 	"files": [
 		"index.ts",
 		"oci-build.ts",
+		"pig",
 		"README.md"
 	],
 	"type": "module",
