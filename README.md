@@ -29,18 +29,19 @@ sudo dnf install podman cpio lz4 e2fsprogs nodejs
 
 ## Install
 
+Install dependencies and the extension itself:
+
 ```bash
-cd ~/.pi/extensions/pi-gondolin-oci
+cd ~/path/to/pi-gondolin-oci
 npm install --ignore-scripts
+pi install /path/to/pi-gondolin-oci
 ```
 
-Run pi with the extension loaded:
+Or run pi with the the (uninstalled) extension loaded:
 
 ```bash
-pi -e ~/.pi/extensions/pi-gondolin-oci
+pi -e ~/path/to/pi-gondolin-oci
 ```
-
-(Or install it globally with `pi install` once published/copied to a repo.)
 
 ## Usage
 
