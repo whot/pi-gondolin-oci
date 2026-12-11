@@ -102,6 +102,8 @@ image: ./my-gondolin-assets     # prebuilt gondolin asset dir
 rootfs_size: 8G             # guest rootfs size (default 2G)
 memory: 4G                  # guest memory in qemu size syntax (gondolin default 1G)
 cpus: 4                     # guest vCPU count (gondolin default 2)
+worktree_git_mount: true    # auto-mount the main repository git dir for
+                            # linked worktrees/submodules (default true)
 
 mounts:
   - /home/me/large-dataset:/mnt/data:ro
@@ -109,6 +111,14 @@ mounts:
 
 The config file (and `Dockerfile`-selection metadata) is masked from the
 guest; the Dockerfile itself stays visible through the workspace mount.
+
+## Git worktrees and submodules
+
+When pi runs inside a linked git worktree (or a repository with submodules), the workspace's `.git` is a file pointing at the main repository's git directory — which lives outside the workspace and would be invisible in the VM, breaking `git commit` and friends. The extension detects this and automatically mounts the main repository's git directory into the guest at its host-identical path (read-write: commits write objects and refs there), so git commands work unchanged.
+
+A configured mount with the same (or a parent) guest path takes precedence; set `worktree_git_mount: false` in the config to disable the auto-mount, e.g. when you prefer to configure an explicit, narrower mount yourself.
+
+Note: this gives the VM read-write access to the whole main repository git directory (all branches' objects and refs), not just the worktree's — inherent to committing from a worktree.
 
 ## Caching
 

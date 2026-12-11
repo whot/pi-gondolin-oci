@@ -124,6 +124,7 @@ interface ParsedMountsConfig {
 	rootfsSize?: string;
 	vmMemory?: string;
 	vmCpus?: number;
+	worktreeGitMount?: boolean;
 	errors: string[];
 }
 
@@ -139,6 +140,7 @@ async function parseMountsFile(
 	let rootfsSize: string | undefined;
 	let vmMemory: string | undefined;
 	let vmCpus: number | undefined;
+	let worktreeGitMount: boolean | undefined;
 
 	// Resolve the guest workspace path before parsing mounts — the overlap
 	// checks below and the VM workspace mount depend on it.
@@ -202,6 +204,14 @@ async function parseMountsFile(
 				errors.push(`${filePath}: "cpus" must be a positive integer`);
 			} else {
 				vmCpus = rawCpus;
+			}
+		}
+		const rawWorktreeGitMount = obj.worktree_git_mount;
+		if (rawWorktreeGitMount !== undefined && rawWorktreeGitMount !== null) {
+			if (typeof rawWorktreeGitMount !== "boolean") {
+				errors.push(`${filePath}: "worktree_git_mount" must be a boolean`);
+			} else {
+				worktreeGitMount = rawWorktreeGitMount;
 			}
 		}
 
@@ -298,6 +308,7 @@ async function parseMountsFile(
 		...(rootfsSize !== undefined ? { rootfsSize } : {}),
 		...(vmMemory !== undefined ? { vmMemory } : {}),
 		...(vmCpus !== undefined ? { vmCpus } : {}),
+		...(worktreeGitMount !== undefined ? { worktreeGitMount } : {}),
 	};
 }
 
@@ -323,6 +334,40 @@ async function findMountsConfig(startDir: string): Promise<string | undefined> {
 	}
 }
 
+// Auto-mount for linked git worktrees and submodules: the workspace's .git is
+// a file pointing at the main repository's git directory ("gitdir: <path>",
+// under <main>/.git/worktrees/<name> or <main>/.git/modules/<name>). Git
+// commands in the guest follow that absolute pointer, so the main git dir is
+// mounted at its host-identical guest path (read-write: commits write objects
+// and refs there). Returns undefined when the workspace is a plain repository
+// or has no .git.
+async function detectWorktreeGitMount(localCwd: string): Promise<MountEntry | undefined> {
+	const dotGitPath = path.join(localCwd, ".git");
+	let content: string;
+	try {
+		const stat = await fs.lstat(dotGitPath);
+		// Plain repository: .git is a directory inside the workspace mount.
+		if (stat.isDirectory()) return undefined;
+		content = await fs.readFile(dotGitPath, "utf8");
+	} catch {
+		return undefined;
+	}
+	// .git file written by git itself: "gitdir: <absolute or cwd-relative path>"
+	const match = /^gitdir: (.+)$/.exec(content.trim());
+	if (!match) return undefined;
+	const gitdir = path.resolve(localCwd, match[1].trim());
+	const marker = `${path.sep}.git${path.sep}`;
+	const markerIndex = gitdir.lastIndexOf(marker);
+	if (markerIndex === -1) return undefined;
+	const mainGitDir = gitdir.slice(0, markerIndex + marker.length - 1);
+	try {
+		await fs.access(mainGitDir);
+	} catch {
+		return undefined;
+	}
+	return { guestPath: toPosix(mainGitDir), hostPath: mainGitDir, mode: "rw" };
+}
+
 async function loadMountsConfig(
 	localCwd: string,
 ): Promise<{
@@ -333,6 +378,7 @@ async function loadMountsConfig(
 	rootfsSize: string | undefined;
 	vmMemory: string | undefined;
 	vmCpus: number | undefined;
+	worktreeGitMount: boolean;
 	configPath: string;
 	errors: string[];
 }> {
@@ -381,6 +427,7 @@ async function loadMountsConfig(
 		// the GONDOLIN_MEMORY/GONDOLIN_CPUS env vars taking precedence.
 		vmMemory: local.vmMemory ?? defaults.vmMemory,
 		vmCpus: local.vmCpus ?? defaults.vmCpus,
+		worktreeGitMount: local.worktreeGitMount ?? defaults.worktreeGitMount ?? true,
 		configPath: localConfigPath,
 		errors,
 	};
@@ -779,11 +826,36 @@ export default function (pi: ExtensionAPI) {
 		// Load additional mounts + image sources from the default config
 		// ($XDG_CONFIG_HOME/pi-gondolin-oci/default.yml) and the per-project
 		// config (host read, masked from guest)
-		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, rootfsSize: configRootfsSize, vmMemory: configMemory, vmCpus: configCpus, configPath, errors: mountErrors } =
+		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, rootfsSize: configRootfsSize, vmMemory: configMemory, vmCpus: configCpus, worktreeGitMount, configPath, errors: mountErrors } =
 			await loadMountsConfig(localCwd);
 		additionalMounts = loadedMounts;
 		for (const err of mountErrors) {
 			ctx?.ui.notify(`Gondolin mounts config: ${err}`, "warning");
+		}
+
+		// Linked worktree or submodule: mount the main repository's git dir so
+		// git commands that follow the .git pointer work in the guest. A
+		// configured mount with the same guest path wins; set
+		// "worktree_git_mount: false" to disable.
+		if (worktreeGitMount) {
+			const gitMount = await detectWorktreeGitMount(localCwd);
+			if (gitMount) {
+				const overlapsWorkspace =
+					gitMount.guestPath === guestWorkspace || gitMount.guestPath.startsWith(guestWorkspace + "/");
+				const alreadyConfigured = additionalMounts.some(
+					(mount) =>
+						mount.guestPath === gitMount.guestPath || mount.guestPath.startsWith(gitMount.guestPath + "/"),
+				);
+				if (overlapsWorkspace) {
+					ctx?.ui.notify(
+						`Gondolin: worktree git dir "${gitMount.hostPath}" overlaps the workspace, not mounting it.`,
+						"warning",
+					);
+				} else if (!alreadyConfigured) {
+					additionalMounts.push(gitMount);
+					additionalMounts.sort((a, b) => b.guestPath.length - a.guestPath.length);
+				}
+			}
 		}
 
 		const imageSource = await resolveImageSource(localCwd, {
