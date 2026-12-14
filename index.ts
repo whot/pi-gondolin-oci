@@ -1105,7 +1105,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		await ensureVm(ctx);
+		const activeVm = await ensureVm(ctx);
 		const localLine = `Current working directory: ${localCwd}`;
 		let guestLine = `Current working directory: ${guestWorkspace} (Gondolin VM; host workspace mounted from ${localCwd})`;
 		if (additionalMounts.length > 0) {
@@ -1117,9 +1117,19 @@ export default function (pi: ExtensionAPI) {
 		if (activeOciImage) {
 			guestLine += `. Guest root filesystem from OCI image ${activeOciImage.imageRef}`;
 		}
-		const systemPrompt = event.systemPrompt.includes(localLine)
+		let systemPrompt = event.systemPrompt.includes(localLine)
 			? event.systemPrompt.replace(localLine, guestLine)
 			: `${event.systemPrompt}\n\n${guestLine}`;
+
+		const imagePromptPath = "/etc/pi-gondolin-oci/AGENTS.md";
+		try {
+			const extra = await activeVm.fs.readFile(imagePromptPath, { encoding: "utf8" });
+			if (extra.trim()) {
+				systemPrompt += `\n\n${extra.trim()}`;
+			}
+		} catch {
+			// no image-specific prompt file; nothing to add
+		}
 		return { systemPrompt };
 	});
 }
