@@ -970,6 +970,31 @@ export default function (pi: ExtensionAPI) {
 			...(memory ? { memory } : {}),
 			...(cpus ? { cpus } : {}),
 		});
+		// Gondolin intercepts guest TLS with a per-boot mitm CA that is only
+		// exposed via env vars (NODE_EXTRA_CA_CERTS etc). Tools that read the
+		// system trust store (git's libcurl, Go/rustls binaries, ...) then fail
+		// with "self-signed certificate in certificate chain". Install the CA
+		// into the guest's system trust store when it is present but not yet
+		// trusted. Best-effort: distros without an update command keep working
+		// through the env vars alone.
+		const trustResult = await created.exec([
+			"/bin/sh",
+			"-c",
+			`if [ -f /etc/gondolin/mitm/ca.crt ]; then
+				if command -v update-ca-trust >/dev/null 2>&1; then
+					cp /etc/gondolin/mitm/ca.crt /etc/pki/ca-trust/source/anchors/gondolin-mitm-ca.crt && update-ca-trust extract
+				elif command -v update-ca-certificates >/dev/null 2>&1; then
+					cp /etc/gondolin/mitm/ca.crt /usr/local/share/ca-certificates/gondolin-mitm-ca.crt && update-ca-certificates
+				fi
+			fi`,
+		]);
+		if (trustResult.exitCode !== 0) {
+			ctx?.ui.notify(
+				`Gondolin: failed to install the mitm CA into the guest trust store (exit ${trustResult.exitCode}); tools reading the system CA bundle may see TLS errors.`,
+				"warning",
+			);
+		}
+
 		const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
 		shellPath = bashProbe.stdout.trim() || "/bin/sh";
 		vm = created;

@@ -149,6 +149,13 @@ large configured size costs little on the host.
 - The Dockerfile build runs on the **host** with your normal container
   runtime privileges — only the resulting rootfs is untrusted-code
   territory.
+- Gondolin intercepts guest TLS traffic with a per-boot mitm CA
+  (`gondolin-mitm-ca`, kept at `/etc/gondolin/mitm/ca.crt` in the guest).
+  Guest tools that follow the injected `SSL_CERT_FILE`/`CURL_CA_BUNDLE`/
+  `NODE_EXTRA_CA_CERTS` env vars work out of the box; for everything else
+  (git's libcurl, Go/rustls binaries, Java, ...) the extension installs the
+  CA into the guest system trust store (`update-ca-trust` /
+  `update-ca-certificates`) right after VM start.
 
 ## Vendored gondolin patches
 
