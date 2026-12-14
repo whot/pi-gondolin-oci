@@ -10,7 +10,7 @@ builder then wraps the exported rootfs with its Alpine-based boot layer
 (Fedora, Debian, ...) inside a real micro-VM. All pi built-in tools
 (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`) and user `!`
 commands execute inside the VM; the host working directory is mounted at
-`/workspace` and writes through to the host.
+(by default) `/workspace` and writes through to the host.
 
 Based on [pi-gondolin-mount](https://github.com/abobco/pi-gondolin-mount).
 
@@ -54,7 +54,62 @@ to you:
 ```dockerfile
 FROM fedora:45
 RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
+# Copy a custom AGENTS.md that will be read by the agent after VM startup
+COPY AGENTS.md /etc/pi-gondolin-oci/AGENTS.md
 ```
+
+By default, `$PWD` is exported as `/workspace` inside the VM. Use the config file
+to export more and/or into custom paths.
+
+## Config file
+
+Guest settings and extra mounts are configured in a project config file —
+`pi-gondolin-oci-config.yml` or `.pi-gondolin-oci/config.yml`, whichever
+exists — searched upwards from the working directory.
+
+Additionally, the defaults in `$XDG_CONFIG_HOME/pi-gondolin-oci/default.yml`.
+apply to every session unless overwritten by the project-specific file.
+
+```yaml
+dockerfile: ./contrib/ci/Dockerfile  # build this Dockerfile
+
+# Alternatively, use the OCI image as base:
+# oci_image: fedora:42            # use this OCI image reference
+# Alternatively, use a specific image you've built earlier
+# image: ./my-gondolin-assets     # prebuilt gondolin asset dir
+
+rootfs_size: 40G            # guest rootfs size (default 2G)
+memory: 8G                  # guest memory in qemu size syntax (gondolin default 1G)
+cpus: 4                     # guest vCPU count (gondolin default 2)
+worktree_git_mount: true    # auto-mount the main repository git dir for
+                            # linked worktrees/submodules (default true)
+
+mounts:
+  - /home/me/large-dataset:/mnt/data:ro
+```
+
+The config file (and `Dockerfile`-selection metadata) is masked from the
+guest; the Dockerfile itself stays visible through the workspace mount.
+
+An example `default.yml` may look like this:
+
+```yaml
+mounts:
+  - /home/whot/.pi/agent/skills:/home/whot/.pi/agent/skills:ro
+  - /home/whot/.pi/extensions:/home/whot/.pi/extensions:ro
+
+dockerfile: Dockerfile.default
+
+image_size: 8G
+memory: 4G
+cpus: 2
+worktree_git_mount: true
+```
+With this default in place, any project's pi agent will have access
+to its skills and extensions. Where pi is started without a project-specific
+configuration it will also create a small 8G image based on the
+`Dockerfile.default` (path is relative to `default.yml`).
+
 
 ## Image source precedence
 
@@ -85,49 +140,32 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 | `GONDOLIN_MEMORY`            | Guest memory, e.g. `4G` (gondolin default `1G`; also config key `memory`, env var wins)                                                                                                                     |
 | `GONDOLIN_CPUS`              | Guest vCPU count (gondolin default `2`; also config key `cpus`, env var wins)                                                                                                                               |
 
-## Config file
-
-Guest settings and extra mounts are configured in a project config file —
-`pi-gondolin-oci-config.yml` or `.pi-gondolin-oci/config.yml`, whichever
-exists — searched upwards from the working directory. Defaults that apply
-to every session merge from `$XDG_CONFIG_HOME/pi-gondolin-oci/default.yml`
-(`~/.config/pi-gondolin-oci/default.yml` when `XDG_CONFIG_HOME` is unset):
-
-```yaml
-# Any one of these selects the guest image:
-dockerfile: ./Dockerfile        # build this Dockerfile
-oci_image: fedora:42            # use this OCI image reference
-image: ./my-gondolin-assets     # prebuilt gondolin asset dir
-
-rootfs_size: 8G             # guest rootfs size (default 2G)
-memory: 4G                  # guest memory in qemu size syntax (gondolin default 1G)
-cpus: 4                     # guest vCPU count (gondolin default 2)
-worktree_git_mount: true    # auto-mount the main repository git dir for
-                            # linked worktrees/submodules (default true)
-
-mounts:
-  - /home/me/large-dataset:/mnt/data:ro
-```
-
-The config file (and `Dockerfile`-selection metadata) is masked from the
-guest; the Dockerfile itself stays visible through the workspace mount.
-
 ## Git worktrees and submodules
 
-When pi runs inside a linked git worktree (or a repository with submodules), the workspace's `.git` is a file pointing at the main repository's git directory — which lives outside the workspace and would be invisible in the VM, breaking `git commit` and friends. The extension detects this and automatically mounts the main repository's git directory into the guest at its host-identical path (read-write: commits write objects and refs there), so git commands work unchanged.
+When pi runs inside a linked git worktree (or a repository with submodules),
+the workspace's `.git` is a file pointing at the main repository's git
+directory — which lives outside the workspace and would be invisible in the VM,
+breaking most `git` commands.
 
-A configured mount with the same (or a parent) guest path takes precedence; set `worktree_git_mount: false` in the config to disable the auto-mount, e.g. when you prefer to configure an explicit, narrower mount yourself.
+This extension detects this and automatically mounts the main repository's git
+directory as `rw` into the guest at its host-identical path, so git commands
+work unchanged.
 
-Note: this gives the VM read-write access to the whole main repository git directory (all branches' objects and refs), not just the worktree's — inherent to committing from a worktree.
+Note: this gives the VM read-write access to the whole main repository git
+directory (all branches' objects and refs), not just the worktree's — inherent
+to committing from a worktree. Set `worktree_git_mount: false` in the config
+file to disable this behavior.
 
 ## Caching
 
 Built images and guest assets live in `~/.cache/gondolin/pi-gondolin-oci/`,
 keyed by a hash of the Dockerfile contents, context dir, runtime and arch.
 (Caches from older versions in `~/.cache/gondolin/oci/` are ignored.)
-Editing the
-Dockerfile triggers a rebuild; changing only files it `COPY`s does **not** —
-set `GONDOLIN_FORCE_BUILD=1` for that (or to bust any cache).
+Editing the Dockerfile triggers a rebuild.
+
+Where a Dockerfile includes a `COPY` command or some other external
+file and only those external file changes, `GONDOLIN_FORCE_BUILD=1` is required
+to force a rebuild of the image.
 
 ## Disk space inside the guest
 
