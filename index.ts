@@ -2,6 +2,9 @@
  * pi-gondolin-oci — Sandbox pi coding agents inside a Gondolin micro-VM
  * whose root filesystem comes from a Dockerfile (or any OCI image).
  *
+ * Subagents spawned as bare `pi` processes share the parent session's VM
+ * when possible (see client-mode.ts) and boot their own VM otherwise.
+ *
  * The Dockerfile is built with podman/docker on the host, then Gondolin's
  * image builder wraps the exported rootfs with its Alpine-based boot layer
  * (kernel + initramfs). The resulting guest keeps the full VM boundary of
@@ -48,6 +51,12 @@ import {
 	VirtualProvider,
 	VM,
 } from "@earendil-works/gondolin";
+import {
+	ClientVm,
+	type ParentSessionInfo,
+	exportSessionEnv,
+	tryClientSession,
+} from "./client-mode.ts";
 import {
 	detectContainerRuntime,
 	ensureOciAssets,
@@ -104,6 +113,46 @@ interface MountEntry {
 	mode: "ro" | "rw"; // read-only or read-write (default: "rw")
 }
 
+// Structural subset of the gondolin VM surface the tool operations use.
+// Implemented by a real VM (own-VM mode) and by ClientVm (shared-session
+// client mode), so both modes share the operations code unchanged.
+interface SessionVm {
+	readonly id: string;
+	readonly fs: {
+		readFile(
+			filePath: string,
+			options: { encoding: BufferEncoding; signal?: AbortSignal },
+		): Promise<string>;
+		readFile(filePath: string, options?: { encoding?: null; signal?: AbortSignal }): Promise<Buffer>;
+		access(filePath: string, options?: { signal?: AbortSignal }): Promise<void>;
+		stat(filePath: string, options?: { signal?: AbortSignal }): Promise<{ isDirectory(): boolean }>;
+		listDir(dirPath: string, options?: { signal?: AbortSignal }): Promise<string[]>;
+		writeFile(filePath: string, content: string | Buffer, options?: { encoding?: BufferEncoding }): Promise<void>;
+		mkdir(dirPath: string, options?: { recursive?: boolean }): Promise<void>;
+	};
+	exec(
+		argv: string[],
+		options: {
+			cwd?: string;
+			env?: Record<string, string>;
+			signal?: AbortSignal;
+		stdout?: "pipe";
+		stderr?: "pipe";
+		},
+	): SessionExecProcess;
+	close(): Promise<void>;
+}
+
+// Promise-like exec handle: `output()` streams chunks, awaiting yields the
+// final result. Satisfied by gondolin's ExecProcess and ClientExecProcess.
+interface SessionExecProcess {
+	output(): AsyncIterable<{ data: Buffer }>;
+	then<TResult>(
+		onFulfilled: (result: { exitCode: number; stdout: string }) => TResult,
+		onRejected?: (reason: unknown) => TResult,
+	): Promise<TResult>;
+}
+
 let additionalMounts: MountEntry[] = [];
 
 // Prebuilt Gondolin asset directory in use (from config `image`); undefined = not set
@@ -111,6 +160,14 @@ let activeImagePath: string | undefined;
 
 // OCI-rootfs image in use this session; undefined = none
 let activeOciImage: OciAssetsResult | undefined;
+
+// " OCI image: ..." note for prompts/notifications, set in both VM and
+// client mode
+let activeImageNote = "";
+
+// Parent session info when this session shares another session's VM
+// (client mode); undefined = own VM
+let clientInfo: ParentSessionInfo | undefined;
 
 // Default mounts merged into every session, from
 // $XDG_CONFIG_HOME/pi-gondolin-oci/default.yml (or ~/.config/... when
@@ -597,7 +654,7 @@ function toGuestPath(localCwd: string, inputPath: string): string {
 	return path.posix.resolve(guestWorkspace, toPosix(trimmed));
 }
 
-function createGondolinReadOps(vm: VM, localCwd: string): ReadOperations {
+function createGondolinReadOps(vm: SessionVm, localCwd: string): ReadOperations {
 	return {
 		readFile: async (filePath) => vm.fs.readFile(toGuestPath(localCwd, filePath)),
 		access: async (filePath) => {
@@ -614,7 +671,7 @@ function createGondolinReadOps(vm: VM, localCwd: string): ReadOperations {
 	};
 }
 
-function createGondolinWriteOps(vm: VM, localCwd: string): WriteOperations {
+function createGondolinWriteOps(vm: SessionVm, localCwd: string): WriteOperations {
 	return {
 		writeFile: async (filePath, content) => {
 			await vm.fs.writeFile(toGuestPath(localCwd, filePath), content, { encoding: "utf8" });
@@ -625,7 +682,7 @@ function createGondolinWriteOps(vm: VM, localCwd: string): WriteOperations {
 	};
 }
 
-function createGondolinEditOps(vm: VM, localCwd: string): EditOperations {
+function createGondolinEditOps(vm: SessionVm, localCwd: string): EditOperations {
 	const readOps = createGondolinReadOps(vm, localCwd);
 	const writeOps = createGondolinWriteOps(vm, localCwd);
 	return {
@@ -635,7 +692,7 @@ function createGondolinEditOps(vm: VM, localCwd: string): EditOperations {
 	};
 }
 
-function createGondolinLsOps(vm: VM, localCwd: string): LsOperations {
+function createGondolinLsOps(vm: SessionVm, localCwd: string): LsOperations {
 	return {
 		exists: async (filePath) => {
 			try {
@@ -651,7 +708,7 @@ function createGondolinLsOps(vm: VM, localCwd: string): LsOperations {
 }
 
 async function walkGuestFiles(
-	vm: VM,
+	vm: SessionVm,
 	root: string,
 	visit: (guestPath: string, relativePath: string) => Promise<boolean>,
 	signal?: AbortSignal,
@@ -667,7 +724,7 @@ async function walkGuestFiles(
 			if (entry === ".git" || entry === "node_modules") continue;
 			const guestPath = path.posix.join(dir, entry);
 			const relativePath = relativeDir ? path.posix.join(relativeDir, entry) : entry;
-			let entryStat: Awaited<ReturnType<VM["fs"]["stat"]>>;
+			let entryStat: Awaited<ReturnType<SessionVm["fs"]["stat"]>>;
 			try {
 				entryStat = await vm.fs.stat(guestPath, { signal });
 			} catch {
@@ -694,7 +751,7 @@ function matchesToolGlob(relativePath: string, pattern: string): boolean {
 	return path.posix.matchesGlob(path.posix.basename(relativePath), pattern);
 }
 
-function createGondolinFindOps(vm: VM, localCwd: string): FindOperations {
+function createGondolinFindOps(vm: SessionVm, localCwd: string): FindOperations {
 	return {
 		exists: async (filePath) => {
 			try {
@@ -751,7 +808,7 @@ function appendGrepBlock(params: {
 }
 
 async function executeGondolinGrep(
-	vm: VM,
+	vm: SessionVm,
 	localCwd: string,
 	params: GrepToolInput,
 	signal?: AbortSignal,
@@ -835,7 +892,7 @@ function sanitizeEnv(env: NodeJS.ProcessEnv | undefined): Record<string, string>
 	return result;
 }
 
-function createGondolinBashOps(vm: VM, localCwd: string, shellPath: string): BashOperations {
+function createGondolinBashOps(vm: SessionVm, localCwd: string, shellPath: string): BashOperations {
 	return {
 		exec: async (command, cwd, { onData, signal, timeout, env }) => {
 			if (signal?.aborted) throw new Error("aborted");
@@ -886,11 +943,61 @@ export default function (pi: ExtensionAPI) {
 	const localFind = createFindTool(localCwd);
 	const localLs = createLsTool(localCwd);
 
-	let vm: VM | undefined;
-	let vmStarting: Promise<VM> | undefined;
+	let vm: VM | ClientVm | undefined;
+	let vmStarting: Promise<VM | ClientVm> | undefined;
 	let shellPath = "/bin/sh";
 
-	async function startVm(ctx?: ExtensionContext): Promise<VM> {
+	async function startVm(ctx?: ExtensionContext): Promise<VM | ClientVm> {
+		// Shared-VM client mode: when spawned as a subagent, attach to the
+		// parent session's VM instead of booting a fresh one. Requires a live
+		// parent session and this process's cwd to be covered by the parent's
+		// mounts. Host-identical guest paths keep the existing path mapping
+		// working unchanged (the child's cwd is its own guest workspace root).
+		const client = await tryClientSession(localCwd, () => {
+			// Parent session connection dropped mid-call: reset so the next tool
+			// call re-resolves (reattach if the session is still alive, otherwise
+			// boot a fresh VM).
+			if (vm !== undefined) {
+				vm = undefined;
+				ctx?.ui.notify(
+					"Gondolin: lost the connection to the parent session VM; a fresh VM will start on the next tool call.",
+					"warning",
+				);
+			}
+		});
+		if (client.vm && client.info) {
+			const info = client.info;
+			if (info.guestWorkspace !== info.hostCwd) {
+				// A custom guest workspace cannot be shared: guestToHost maps guest
+				// paths under info.guestWorkspace, but this child generates them
+				// under its own cwd (host-identical). Fall back to a fresh VM even
+				// when the child's cwd equals the parent's.
+				ctx?.ui.notify(
+					`Gondolin: parent session uses a custom guest workspace; starting a fresh VM for ${localCwd}.`,
+					"info",
+				);
+			} else {
+				guestWorkspace = toPosix(localCwd);
+				additionalMounts = info.mounts;
+				shellPath = info.shellPath;
+				clientInfo = info;
+				activeImageNote = info.imageNote;
+				const created = client.vm;
+				vm = created;
+				ctx?.ui.setStatus(
+					"gondolin",
+					ctx.ui.theme.fg("accent", `Gondolin: ${created.id.slice(0, 8)} (shared)`),
+				);
+				ctx?.ui.notify(
+					`Gondolin: attached to parent session VM ${info.id.slice(0, 8)}; ${localCwd} is shared.${info.imageNote}`,
+					"info",
+				);
+				return created;
+			}
+		} else if (client.reason) {
+			ctx?.ui.notify(`Gondolin: not sharing a parent session VM (${client.reason}); starting a fresh VM.`, "info");
+		}
+
 		ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: starting ${guestWorkspace}`));
 
 		// Load additional mounts + image sources from the default config
@@ -1068,15 +1175,31 @@ export default function (pi: ExtensionAPI) {
 		const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
 		shellPath = bashProbe.stdout.trim() || "/bin/sh";
 		vm = created;
+		activeImageNote = imageNote;
 		ctx?.ui.setStatus(
 			"gondolin",
 			ctx.ui.theme.fg("accent", `Gondolin: ${created.id.slice(0, 8)} (${guestWorkspace})`),
 		);
 		ctx?.ui.notify(`Gondolin VM ready. ${localCwd} is mounted at ${guestWorkspace}.${imageNote}`, "info");
+		// Advertise this VM to spawned subagents: they inherit the environment
+		// and attach as clients instead of booting their own VM. A session that
+		// is itself a client keeps the root session's advertisement so
+		// grandchildren attach to the same (root) VM.
+		if (!clientInfo) {
+			exportSessionEnv({
+				id: created.id,
+				hostCwd: localCwd,
+				guestWorkspace,
+				mounts: additionalMounts.map((m) => ({ guestPath: m.guestPath, hostPath: m.hostPath, mode: m.mode })),
+				maskedFiles: MASKED_GUEST_FILES,
+				shellPath,
+				imageNote,
+			});
+		}
 		return created;
 	}
 
-	async function ensureVm(ctx?: ExtensionContext): Promise<VM> {
+	async function ensureVm(ctx?: ExtensionContext): Promise<VM | ClientVm> {
 		if (vm) return vm;
 		if (!vmStarting) {
 			vmStarting = startVm(ctx).finally(() => {
@@ -1107,16 +1230,15 @@ export default function (pi: ExtensionAPI) {
 		description: "Show Gondolin VM status",
 		handler: async (_args, ctx) => {
 			const activeVm = await ensureVm(ctx);
-			ctx.ui.notify(
-				[
-					`Gondolin VM: ${activeVm.id}`,
-					`Host workspace: ${localCwd}`,
-					`Guest workspace: ${guestWorkspace}`,
-					`Image: ${activeOciImage ? `${activeOciImage.imageRef} (${activeOciImage.assetDir})` : (activeImagePath ?? "default")}`,
-					`Shell: ${shellPath}`,
-				].join("\n"),
-				"info",
-			);
+			const lines = [
+				`Gondolin VM: ${activeVm.id}${clientInfo ? " (shared with parent session)" : ""}`,
+				`Host workspace: ${localCwd}`,
+				`Guest workspace: ${guestWorkspace}`,
+				`Image: ${activeOciImage ? `${activeOciImage.imageRef} (${activeOciImage.assetDir})` : (activeImagePath ?? "default")}`,
+				`Shell: ${shellPath}`,
+			];
+			if (clientInfo) lines.push(`Parent session: ${clientInfo.id} (${clientInfo.hostCwd})`);
+			ctx.ui.notify(lines.join("\n"), "info");
 		},
 	});
 
@@ -1209,8 +1331,8 @@ export default function (pi: ExtensionAPI) {
 				.join(", ");
 			guestLine += `. Additional mounts: ${mountDescs}`;
 		}
-		if (activeOciImage) {
-			guestLine += `. Guest root filesystem from OCI image ${activeOciImage.imageRef}`;
+		if (activeImageNote) {
+			guestLine += `.${activeImageNote}`;
 		}
 		let systemPrompt = event.systemPrompt.includes(localLine)
 			? event.systemPrompt.replace(localLine, guestLine)

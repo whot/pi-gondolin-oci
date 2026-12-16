@@ -14,6 +14,7 @@
 	],
 	"files": [
 		"index.ts",
+		"client-mode.ts",
 		"oci-build.ts",
 		"pig",
 		"README.md"

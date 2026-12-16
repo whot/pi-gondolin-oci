@@ -158,6 +158,54 @@ configuration it will also create a small 8G image based on the
 | `GONDOLIN_MEMORY`            | Guest memory, e.g. `4G` (gondolin default `1G`; also config key `memory`, env var wins)                                                                                                                     |
 | `GONDOLIN_CPUS`              | Guest vCPU count (gondolin default `2`; also config key `cpus`, env var wins)                                                                                                                               |
 
+## Subagents and shared sessions
+
+Subagent extensions (zdev workers, pi-subagents, ...) spawn children as
+bare `pi` processes. Instead of booting their own VM, such a child attaches
+to the **parent session's VM** when it can:
+
+- The parent exports `GONDOLIN_OCI_SESSION` / `GONDOLIN_OCI_SESSION_INFO`
+  (session id + workspace/mount metadata) into its environment; children
+  inherit both.
+- A child attaches when the parent session is alive, the child's cwd is
+  covered by the parent's mounts, and the parent uses host-identical guest
+  paths (the default). `bash` then runs over gondolin's session IPC socket;
+  file operations run host-side (the mounts are host-backed and write
+  through).
+- Anything else — no parent, dead parent session, cwd outside the parent's
+  mounts — transparently falls back to a fresh VM (per the pig-style config
+  resolution above, so worktree children get the right image too).
+- A child in client mode keeps the root session's advertisement, so
+  grandchildren share the same VM.
+
+Notes and limitations:
+
+- Children depend on the parent process staying alive (the VM dies with it);
+  a lost connection is detected and the next tool call falls back to a fresh
+  VM.
+- The control protocol has no per-process kill: aborting a `bash` call
+  closes the connection and the tool call fails, but the command may keep
+  running inside the sandboxed guest.
+- All children share one guest's CPU/memory; parallel workloads that need
+  real isolation should run outside the parent's mounts to get their own VM.
+
+### zdev worktrees
+
+zdev creates linked source worktrees at run time. Create them **inside the
+destination repository**, e.g. `<destination>/.zdev/worktrees/<task-id>`, so
+they are covered by the parent session's workspace mount and workers can
+share the VM. A ready-to-paste instruction for global agent instructions
+(`~/.pi/agent/AGENTS.md`):
+
+```
+When creating zdev source worktrees, place them at
+<destination>/.zdev/worktrees/<task-id> so sandboxed sessions share the
+workspace mount.
+```
+
+Worktrees outside the parent's mounts still work — those children boot their
+own VM — but lose the shared-session benefits.
+
 ## Git worktrees and submodules
 
 When pi runs inside a linked git worktree (or a repository with submodules),
