@@ -58,17 +58,35 @@ RUN dnf -y install gcc make git ripgrep python3 && dnf clean all
 COPY AGENTS.md /etc/pi-gondolin-oci/AGENTS.md
 ```
 
-By default, `$PWD` is exported as `/workspace` inside the VM. Use the config file
-to export more and/or into custom paths.
+By default, `$PWD` is mounted at the same absolute path inside the VM
+(host-identical guest paths, matching the `pig` wrapper). A bare `pi`
+process configures itself exactly like `pig` does: the config is selected
+by the directory name (`$XDG_CONFIG_HOME/pi-gondolin-oci/<basename of
+$PWD>.yml`) when no project-local config exists, and the workspace is
+mounted at the process's own cwd. Use the config file to export more
+and/or into custom paths.
 
 ## Config file
 
 Guest settings and extra mounts are configured in a project config file —
 `pi-gondolin-oci-config.yml` or `.pi-gondolin-oci/config.yml`, whichever
-exists — searched upwards from the working directory.
+exists — searched upwards from the working directory. When none exists,
+the pig-style config `$XDG_CONFIG_HOME/pi-gondolin-oci/<basename of the
+working directory>.yml` is used (also tried against the main repository
+root when the working directory is a linked git worktree), so spawned
+subagents — which run bare `pi` without the `pig` wrapper — resolve the
+same configuration as their parent session.
 
-Additionally, the defaults in `$XDG_CONFIG_HOME/pi-gondolin-oci/default.yml`.
+Additionally, the defaults in `$XDG_CONFIG_HOME/pi-gondolin-oci/default.yml`
 apply to every session unless overwritten by the project-specific file.
+
+Search order:
+
+1. `GONDOLIN_MOUNT_CONFIG` env var (explicit override)
+2. `pi-gondolin-oci-config.yml` / `.pi-gondolin-oci/config.yml`, searched upwards
+3. `$XDG_CONFIG_HOME/pi-gondolin-oci/<basename of cwd>.yml` (pig's rule;
+   for a linked worktree, the main repository root's basename is tried)
+4. none found → `default.yml` defaults only
 
 ```yaml
 dockerfile: ./contrib/ci/Dockerfile  # build this Dockerfile
@@ -133,7 +151,7 @@ configuration it will also create a small 8G image based on the
 | `GONDOLIN_CONTAINER_RUNTIME` | `podman` or `docker` (default: auto-detect, podman first)                                                                                                                                                   |
 | `GONDOLIN_ARCH`              | Target arch `x86_64`/`aarch64` (default: host arch)                                                                                                                                                         |
 | `GONDOLIN_FORCE_BUILD=1`     | Rebuild the OCI image and guest assets, ignoring caches                                                                                                                                                     |
-| `GONDOLIN_GUEST_WORKSPACE`   | Guest mount point for the workspace (default `/workspace`)                                                                                                                                                  |
+| `GONDOLIN_GUEST_WORKSPACE`   | Guest mount point for the workspace (default: the host cwd, so guest paths are host-identical; honored only when it matches the process cwd — subagent children inherit the parent's value, which is ignored for a different cwd; also config key `workspace`)                 |
 | `GONDOLIN_MOUNT_CONFIG`      | Explicit mounts-config file path                                                                                                                                                                            |
 | `GONDOLIN_CLI_PATH`          | Explicit path to the gondolin CLI script (auto-detected from the extension's node_modules normally)                                                                                                         |
 | `GONDOLIN_ROOTFS_SIZE`       | Guest rootfs size, e.g. `2G` (default `2G`; also config key `rootfs_size`). Virtual size: the ext4 is sparsified after the build and sessions run on a copy-on-write overlay, so it costs little host disk  |

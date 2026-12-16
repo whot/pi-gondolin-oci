@@ -14,7 +14,12 @@
  *
  * Project config is a "pi-gondolin-oci-config.yml" or
  * ".pi-gondolin-oci/config.yml" in the working directory (or any parent); the
- * closest directory wins. Image source, in order of precedence:
+ * closest directory wins. When none exists, the pig-style config
+ * "$XDG_CONFIG_HOME/pi-gondolin-oci/<basename of cwd>.yml" is used (also
+ * tried against the main repository root when cwd is a linked worktree), so a
+ * bare `pi` process — e.g. a spawned subagent — configures itself without the
+ * `pig` wrapper. The guest workspace defaults to the host cwd (host-identical
+ * guest paths), matching `pig`. Image source, in order of precedence:
  *   1. "image" in the project config (prebuilt gondolin asset dir)
  *   2. GONDOLIN_OCI_IMAGE env var — use an existing OCI image reference
  *   3. GONDOLIN_DOCKERFILE env var — build this Dockerfile
@@ -75,8 +80,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 // Guest path the workspace is mounted at; resolved from the
-// GONDOLIN_GUEST_WORKSPACE env var, the "workspace" config key, or
-// "/workspace" (default).
+// GONDOLIN_GUEST_WORKSPACE env var, the "workspace" config key, or the host
+// cwd (host-identical guest paths, matching `pig`).
 let guestWorkspace = "/workspace";
 const DEFAULT_GREP_LIMIT = 100;
 
@@ -142,15 +147,9 @@ async function parseMountsFile(
 	let vmCpus: number | undefined;
 	let worktreeGitMount: boolean | undefined;
 
-	// Resolve the guest workspace path before parsing mounts — the overlap
-	// checks below and the VM workspace mount depend on it.
-	// Precedence: env var > config "workspace" key > /workspace.
-	const envWorkspace = process.env.GONDOLIN_GUEST_WORKSPACE?.trim();
-	if (envWorkspace !== undefined && (envWorkspace === "" || !path.posix.isAbsolute(envWorkspace) || envWorkspace === "/")) {
-		errors.push(`GONDOLIN_GUEST_WORKSPACE: must be an absolute guest path (e.g. "/workspace")`);
-	} else if (envWorkspace) {
-		guestWorkspace = toPosix(envWorkspace);
-	}
+	// The guest workspace path is resolved by the caller (loadMountsConfig)
+	// before mounts are parsed; the "workspace" config key below applies on
+	// top of it. The overlap checks depend on it.
 
 	try {
 		const raw = await fs.readFile(filePath, "utf8");
@@ -224,7 +223,7 @@ async function parseMountsFile(
 				rawWorkspace.trim() === "/"
 			) {
 				errors.push(`${filePath}: "workspace" must be an absolute guest path (e.g. "/workspace")`);
-			} else if (!envWorkspace) {
+			} else {
 				guestWorkspace = toPosix(rawWorkspace.trim());
 			}
 		}
@@ -334,6 +333,53 @@ async function findMountsConfig(startDir: string): Promise<string | undefined> {
 	}
 }
 
+// pig-style config lookup: "$XDG_CONFIG_HOME/pi-gondolin-oci/<basename of
+// dir>.yml" (the ".yml" suffix is optional). This is what the `pig` wrapper
+// selects via GONDOLIN_MOUNT_CONFIG; doing it here too means a bare `pi`
+// process (e.g. a spawned subagent) gets the same config without the wrapper.
+async function findDirnameConfig(dir: string): Promise<string | undefined> {
+	const configDir = path.join(
+		process.env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), ".config"),
+		"pi-gondolin-oci",
+	);
+	const base = path.basename(path.resolve(dir));
+	if (!base || base === "/") return undefined;
+	for (const name of [`${base}.yml`, base]) {
+		const candidate = path.join(configDir, name);
+		try {
+			const stat = await fs.stat(candidate);
+			if (stat.isFile()) return candidate;
+		} catch {
+			// not present, try the next name
+		}
+	}
+	return undefined;
+}
+
+// Main repository root when the cwd is a linked worktree or a submodule
+// (".git" is a file pointing into <main>/.git/worktrees/... or .../modules/...).
+// Returns undefined for a plain repository checkout.
+async function resolveMainRepoRoot(localCwd: string): Promise<string | undefined> {
+	let content: string;
+	try {
+		const stat = await fs.lstat(path.join(localCwd, ".git"));
+		if (stat.isDirectory()) return undefined;
+		content = await fs.readFile(path.join(localCwd, ".git"), "utf8");
+	} catch {
+		return undefined;
+	}
+	const match = /^gitdir: (.+)$/.exec(content.trim());
+	if (!match) return undefined;
+	const gitdir = path.resolve(localCwd, match[1].trim());
+	const marker = `${path.sep}.git${path.sep}`;
+	const markerIndex = gitdir.lastIndexOf(marker);
+	if (markerIndex === -1) return undefined;
+	const mainGitDir = gitdir.slice(0, markerIndex + marker.length - 1);
+	const mainRoot = path.dirname(mainGitDir);
+	if (mainRoot === path.dirname(localCwd)) return undefined; // not a separate worktree
+	return mainRoot;
+}
+
 // Auto-mount for linked git worktrees and submodules: the workspace's .git is
 // a file pointing at the main repository's git directory ("gitdir: <path>",
 // under <main>/.git/worktrees/<name> or <main>/.git/modules/<name>). Git
@@ -368,7 +414,7 @@ async function detectWorktreeGitMount(localCwd: string): Promise<MountEntry | un
 	return { guestPath: toPosix(mainGitDir), hostPath: mainGitDir, mode: "rw" };
 }
 
-async function loadMountsConfig(
+export async function loadMountsConfig(
 	localCwd: string,
 ): Promise<{
 	mounts: MountEntry[];
@@ -380,9 +426,22 @@ async function loadMountsConfig(
 	vmCpus: number | undefined;
 	worktreeGitMount: boolean;
 	configPath: string;
+	guestWorkspace: string;
 	errors: string[];
 }> {
 	const errors: string[] = [];
+
+	// Guest workspace: host-identical by default (this process's own cwd),
+	// matching `pig`. GONDOLIN_GUEST_WORKSPACE is honored only when it points
+	// at our own cwd — subagent children inherit the parent session's value,
+	// which is wrong for any child running in a different directory. The
+	// "workspace" config key (parsed below) overrides both.
+	guestWorkspace = toPosix(localCwd);
+	const envWorkspace = process.env.GONDOLIN_GUEST_WORKSPACE?.trim();
+	if (envWorkspace && path.resolve(envWorkspace) === localCwd) {
+		guestWorkspace = toPosix(envWorkspace);
+	}
+
 	// Defaults first; local config overrides defaults on guest-path collisions.
 	// The default config lives at $XDG_CONFIG_HOME/pi-gondolin-oci/default.yml
 	// (~/.config/pi-gondolin-oci/default.yml when unset); the per-project config
@@ -396,8 +455,18 @@ async function loadMountsConfig(
 	if (envConfig) {
 		localConfigPath = path.resolve(localCwd, envConfig);
 	} else {
+		// Search order: project config files upwards from the cwd, then the
+		// pig-style "$XDG_CONFIG_HOME/pi-gondolin-oci/<basename of dir>.yml"
+		// (also tried for the main repository root when the cwd is a linked
+		// worktree), so bare `pi` processes configure themselves like `pig`.
 		try {
-			localConfigPath = (await findMountsConfig(localCwd)) ?? path.join(localCwd, MOUNTS_CONFIG_CANDIDATES[0]);
+			let found = await findMountsConfig(localCwd);
+			if (!found) found = await findDirnameConfig(localCwd);
+			if (!found) {
+				const mainRoot = await resolveMainRepoRoot(localCwd);
+				if (mainRoot) found = await findDirnameConfig(mainRoot);
+			}
+			localConfigPath = found ?? path.join(localCwd, MOUNTS_CONFIG_CANDIDATES[0]);
 		} catch (err) {
 			// e.g. a config file exists but is not readable — surface it instead of
 			// silently using a config from further up the tree.
@@ -429,6 +498,7 @@ async function loadMountsConfig(
 		vmCpus: local.vmCpus ?? defaults.vmCpus,
 		worktreeGitMount: local.worktreeGitMount ?? defaults.worktreeGitMount ?? true,
 		configPath: localConfigPath,
+		guestWorkspace,
 		errors,
 	};
 }
