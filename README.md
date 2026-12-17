@@ -102,6 +102,18 @@ cpus: 4                     # guest vCPU count (gondolin default 2)
 worktree_git_mount: true    # auto-mount the main repository git dir for
                             # linked worktrees/submodules (default true)
 
+# Host-mapped raw TCP egress. The guest has no NAT: any TCP that is not
+# mediated HTTP(S) is dropped. tcp_hosts opens explicit tunnels: for each
+# mapping the gondolin daemon (on the host) resolves and connects the
+# upstream, and the guest connects to the mapped hostname as if it were
+# local. Keys are guest hostnames (optionally host:port for port-specific
+# rules); values are upstream host:port. Enabling a mapping also switches
+# the synthetic DNS to per-host mode, so each mapped name gets its own
+# address.
+tcp_hosts:
+  t450.local: t450.local:22   # `ssh t450.local` from the guest reaches the host's t450:22
+  frog.local: frog.local:22
+
 mounts:
   - /home/me/large-dataset:/mnt/data:ro
 ```

@@ -186,6 +186,7 @@ interface ParsedMountsConfig {
 	rootfsSize?: string;
 	vmMemory?: string;
 	vmCpus?: number;
+	tcpHosts?: Record<string, string>;
 	worktreeGitMount?: boolean;
 	errors: string[];
 }
@@ -202,6 +203,7 @@ async function parseMountsFile(
 	let rootfsSize: string | undefined;
 	let vmMemory: string | undefined;
 	let vmCpus: number | undefined;
+	let tcpHosts: Record<string, string> | undefined;
 	let worktreeGitMount: boolean | undefined;
 
 	// The guest workspace path is resolved by the caller (loadMountsConfig)
@@ -260,6 +262,36 @@ async function parseMountsFile(
 				errors.push(`${filePath}: "cpus" must be a positive integer`);
 			} else {
 				vmCpus = rawCpus;
+			}
+		}
+		// Host-mapped TCP egress: guest host[:port] -> upstream host:port.
+		// The daemon resolves and connects the upstream on the host, so the
+		// guest can reach e.g. LAN hosts over ssh without host credentials.
+		// Gondolin validates the entries and auto-selects per-host synthetic
+		// DNS when tcp mappings are present.
+		const rawTcpHosts = obj.tcp_hosts;
+		if (rawTcpHosts !== undefined && rawTcpHosts !== null) {
+			if (typeof rawTcpHosts !== "object" || Array.isArray(rawTcpHosts)) {
+				errors.push(`${filePath}: "tcp_hosts" must be a YAML mapping (e.g. { "t450.local": "t450.local:22" })`);
+			} else {
+				const entries: Record<string, string> = {};
+				let valid = true;
+				for (const [key, value] of Object.entries(rawTcpHosts as Record<string, unknown>)) {
+					if (key.trim() === "") {
+						errors.push(`${filePath}: tcp_hosts keys must be non-empty hostnames`);
+						valid = false;
+						continue;
+					}
+					if (typeof value !== "string" || value.trim() === "" || !value.includes(":")) {
+						errors.push(
+							`${filePath}: tcp_hosts entry "${key}" must map to a non-empty "host:port" string, got ${JSON.stringify(value)}`,
+						);
+						valid = false;
+						continue;
+					}
+					entries[key.trim()] = value.trim();
+				}
+				if (valid && Object.keys(entries).length > 0) tcpHosts = entries;
 			}
 		}
 		const rawWorktreeGitMount = obj.worktree_git_mount;
@@ -364,6 +396,7 @@ async function parseMountsFile(
 		...(rootfsSize !== undefined ? { rootfsSize } : {}),
 		...(vmMemory !== undefined ? { vmMemory } : {}),
 		...(vmCpus !== undefined ? { vmCpus } : {}),
+		...(tcpHosts !== undefined ? { tcpHosts } : {}),
 		...(worktreeGitMount !== undefined ? { worktreeGitMount } : {}),
 	};
 }
@@ -481,6 +514,7 @@ export async function loadMountsConfig(
 	rootfsSize: string | undefined;
 	vmMemory: string | undefined;
 	vmCpus: number | undefined;
+	tcpHosts: Record<string, string> | undefined;
 	worktreeGitMount: boolean;
 	configPath: string;
 	guestWorkspace: string;
@@ -553,6 +587,12 @@ export async function loadMountsConfig(
 		// the GONDOLIN_MEMORY/GONDOLIN_CPUS env vars taking precedence.
 		vmMemory: local.vmMemory ?? defaults.vmMemory,
 		vmCpus: local.vmCpus ?? defaults.vmCpus,
+		// tcp_hosts merges per key: local entries override defaults with the
+		// same guest hostname; entries from both files are kept.
+		tcpHosts: {
+			...(defaults.tcpHosts ?? {}),
+			...(local.tcpHosts ?? {}),
+		},
 		worktreeGitMount: local.worktreeGitMount ?? defaults.worktreeGitMount ?? true,
 		configPath: localConfigPath,
 		guestWorkspace,
@@ -1003,7 +1043,7 @@ export default function (pi: ExtensionAPI) {
 		// Load additional mounts + image sources from the default config
 		// ($XDG_CONFIG_HOME/pi-gondolin-oci/default.yml) and the per-project
 		// config (host read, masked from guest)
-		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, rootfsSize: configRootfsSize, vmMemory: configMemory, vmCpus: configCpus, worktreeGitMount, configPath, errors: mountErrors } =
+		const { mounts: loadedMounts, image: configImage, dockerfile: configDockerfile, ociImage: configOciImage, rootfsSize: configRootfsSize, vmMemory: configMemory, vmCpus: configCpus, tcpHosts: configTcpHosts, worktreeGitMount, configPath, errors: mountErrors } =
 			await loadMountsConfig(localCwd);
 		additionalMounts = loadedMounts;
 		for (const err of mountErrors) {
@@ -1146,6 +1186,10 @@ export default function (pi: ExtensionAPI) {
 			...(imagePath ? { sandbox: { imagePath } } : {}),
 			...(memory ? { memory } : {}),
 			...(cpus ? { cpus } : {}),
+			// Host-mapped TCP egress: the daemon (running on the host) resolves
+			// and connects each upstream, the guest just connects to the mapped
+			// hostname. No host ssh material is exposed to the guest.
+			...(configTcpHosts && Object.keys(configTcpHosts).length > 0 ? { tcp: { hosts: configTcpHosts } } : {}),
 		});
 		// Gondolin intercepts guest TLS with a per-boot mitm CA that is only
 		// exposed via env vars (NODE_EXTRA_CA_CERTS etc). Tools that read the
