@@ -176,14 +176,21 @@ Subagent extensions (zdev workers, pi-subagents, ...) spawn children as
 bare `pi` processes. Instead of booting their own VM, such a child attaches
 to the **parent session's VM** when it can:
 
-- The parent exports `GONDOLIN_OCI_SESSION` / `GONDOLIN_OCI_SESSION_INFO`
-  (session id + workspace/mount metadata) into its environment; children
-  inherit both.
+- The parent advertises its session in two ways: through
+  `GONDOLIN_OCI_SESSION` / `GONDOLIN_OCI_SESSION_INFO` environment variables
+  (session id + workspace/mount metadata) for children that inherit its
+  environment, **and** through a file-based registry at
+  `~/.cache/gondolin/pi-oci-sessions/<session-id>.json` for children that do
+  not. Terminal-multiplexer panes (tmux/zellij windows spawned by subagent
+  extensions) get a fresh login-shell environment and never see the env
+  vars — the registry is what lets them find the parent anyway.
 - A child attaches when the parent session is alive, the child's cwd is
   covered by the parent's mounts, and the parent uses host-identical guest
   paths (the default). `bash` then runs over gondolin's session IPC socket;
   file operations run host-side (the mounts are host-backed and write
-  through).
+  through). Registry liveness is checked via the recorded pid plus
+  gondolin's own session lookup (pid + socket), and dead entries are
+  garbage-collected opportunistically.
 - Anything else — no parent, dead parent session, cwd outside the parent's
   mounts — transparently falls back to a fresh VM (per the pig-style config
   resolution above, so worktree children get the right image too).

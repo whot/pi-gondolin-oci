@@ -55,7 +55,9 @@ import {
 	ClientVm,
 	type ParentSessionInfo,
 	exportSessionEnv,
+	registerSessionEntry,
 	tryClientSession,
+	unregisterSessionEntry,
 } from "./client-mode.ts";
 import {
 	detectContainerRuntime,
@@ -987,6 +989,10 @@ export default function (pi: ExtensionAPI) {
 	let vmStarting: Promise<VM | ClientVm> | undefined;
 	let shellPath = "/bin/sh";
 
+	// Info blob this session exported for its children (own-VM mode); the
+	// registry entry is removed again on shutdown.
+	let ownSessionInfo: ParentSessionInfo | undefined;
+
 	async function startVm(ctx?: ExtensionContext): Promise<VM | ClientVm> {
 		// Shared-VM client mode: when spawned as a subagent, attach to the
 		// parent session's VM instead of booting a fresh one. Requires a live
@@ -1230,7 +1236,7 @@ export default function (pi: ExtensionAPI) {
 		// is itself a client keeps the root session's advertisement so
 		// grandchildren attach to the same (root) VM.
 		if (!clientInfo) {
-			exportSessionEnv({
+			const ownInfo: ParentSessionInfo = {
 				id: created.id,
 				hostCwd: localCwd,
 				guestWorkspace,
@@ -1238,7 +1244,12 @@ export default function (pi: ExtensionAPI) {
 				maskedFiles: MASKED_GUEST_FILES,
 				shellPath,
 				imageNote,
-			});
+			};
+			ownSessionInfo = ownInfo;
+			exportSessionEnv(ownInfo);
+			// Env vars don't survive a fresh mux-pane shell; also advertise the
+			// session in the file registry so spawned subagents can attach.
+			await registerSessionEntry(ownInfo);
 		}
 		return created;
 	}
@@ -1261,6 +1272,11 @@ export default function (pi: ExtensionAPI) {
 		const activeVm = vm;
 		vm = undefined;
 		vmStarting = undefined;
+		const registered = ownSessionInfo;
+		ownSessionInfo = undefined;
+		if (registered) {
+			void unregisterSessionEntry(registered.id);
+		}
 		if (!activeVm) return;
 		ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("muted", "Gondolin: stopping"));
 		try {

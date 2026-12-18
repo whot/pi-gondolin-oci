@@ -3,9 +3,12 @@
  *
  * A parent pi session runs the Gondolin VM and exports its session id plus a
  * small info blob through the environment (GONDOLIN_OCI_SESSION /
- * GONDOLIN_OCI_SESSION_INFO). Subagent children inherit both when they are
- * spawned as bare `pi` processes. Instead of booting their own VM, they attach
- * to the parent's VM through gondolin's session IPC socket:
+ * GONDOLIN_OCI_SESSION_INFO) and a file-based registry
+ * (~/.cache/gondolin/pi-oci-sessions/<id>.json). Subagent children that
+ * inherit the environment pick up the env vars; children spawned in a fresh
+ * environment (terminal-multiplexer panes) find the parent via the registry.
+ * Instead of booting their own VM, they attach to the parent's VM through
+ * gondolin's session IPC socket:
  *
  *   - `bash` runs over the session IPC (exec control protocol, one socket
  *     connection per exec, credit-window flow control — same pattern as
@@ -27,6 +30,7 @@
  */
 
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { connectToSession, findSession } from "@earendil-works/gondolin";
 
@@ -53,6 +57,156 @@ export interface ParentSessionInfo {
 export function exportSessionEnv(info: ParentSessionInfo): void {
 	process.env[SESSION_ENV] = info.id;
 	process.env[SESSION_INFO_ENV] = JSON.stringify(info);
+}
+
+// ---------------------------------------------------------------------------
+// File-based session registry
+// ---------------------------------------------------------------------------
+// Environment variables only reach children that inherit this process's
+// environment. Subagents spawned in a terminal-multiplexer pane get a fresh
+// login-shell environment instead, so the env handoff above never reaches
+// them and every child would boot its own VM. The registry below lets such
+// children discover a live parent session on the same machine:
+//
+//   <registry>/<session-id>.json  ->  { info: ParentSessionInfo, pid, createdAt }
+//
+// The entry is written once the parent's VM is running and removed on
+// shutdown. Children pick the live session whose host cwd covers their own,
+// deepest match first, and verify liveness through gondolin's findSession()
+// (pid + socket check) before attaching.
+
+export const REGISTRY_DIR_ENV = "GONDOLIN_OCI_REGISTRY_DIR";
+
+export function registryDir(): string {
+	return (
+		process.env[REGISTRY_DIR_ENV]?.trim() ||
+		path.join(process.env.XDG_CACHE_HOME?.trim() || path.join(os.homedir(), ".cache"), "gondolin", "pi-oci-sessions")
+	);
+}
+
+function registryEntryPath(id: string): string {
+	return path.join(registryDir(), `${id}.json`);
+}
+
+/** Record this session's VM so env-less children (mux panes) can find it. */
+export async function registerSessionEntry(info: ParentSessionInfo): Promise<void> {
+	const dir = registryDir();
+	await fsp.mkdir(dir, { recursive: true });
+	const entry = { info, pid: process.pid, createdAt: new Date().toISOString() };
+	await fsp.writeFile(registryEntryPath(info.id), JSON.stringify(entry), { encoding: "utf8" });
+}
+
+/** Remove this session's registry entry (best effort, e.g. on shutdown). */
+export async function unregisterSessionEntry(id: string): Promise<void> {
+	try {
+		await fsp.rm(registryEntryPath(id), { force: true });
+	} catch {
+		// best effort
+	}
+}
+
+interface RegistryEntry {
+	info: ParentSessionInfo;
+	pid?: number;
+	createdAt?: string;
+}
+
+function parseRegistryEntry(raw: string): RegistryEntry | undefined {
+	try {
+		const parsed = JSON.parse(raw) as { info?: Partial<ParentSessionInfo>; pid?: number; createdAt?: string };
+		const info = parsed.info;
+		if (
+			!info ||
+			typeof info.id !== "string" ||
+			typeof info.hostCwd !== "string" ||
+			typeof info.guestWorkspace !== "string" ||
+			!Array.isArray(info.mounts) ||
+			!Array.isArray(info.maskedFiles) ||
+			typeof info.shellPath !== "string" ||
+			typeof info.imageNote !== "string"
+		) {
+			return undefined;
+		}
+		return {
+			info: {
+				id: info.id,
+				hostCwd: info.hostCwd,
+				guestWorkspace: info.guestWorkspace,
+				mounts: info.mounts.map((m) => ({
+						guestPath: m.guestPath,
+					hostPath: m.hostPath,
+					mode: m.mode === "ro" ? "ro" : "rw",
+				})),
+				maskedFiles: info.maskedFiles,
+				shellPath: info.shellPath,
+				imageNote: info.imageNote,
+			},
+			pid: parsed.pid,
+			createdAt: parsed.createdAt,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+async function listSessionEntries(): Promise<RegistryEntry[]> {
+	let files: string[];
+	try {
+		files = await fsp.readdir(registryDir());
+	} catch {
+		return [];
+	}
+	const entries: RegistryEntry[] = [];
+	for (const file of files) {
+		if (!file.endsWith(".json")) continue;
+		try {
+			const raw = await fsp.readFile(path.join(registryDir(), file), "utf8");
+			const entry = parseRegistryEntry(raw);
+			if (entry) entries.push(entry);
+		} catch {
+			// unreadable/corrupt entry: skip it
+		}
+	}
+	return entries;
+}
+
+function hostPidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Find a live parent session covering localCwd without env vars:
+ * live pid + live gondolin session + deepest hostCwd coverage wins.
+ */
+export async function findParentFromRegistry(localCwd: string): Promise<ParentSessionInfo | undefined> {
+	const entries = await listSessionEntries();
+	const dead: Promise<void>[] = [];
+	let best: { info: ParentSessionInfo; depth: number; createdAt: number } | undefined;
+	for (const entry of entries) {
+		if (entry.pid !== undefined && !hostPidAlive(entry.pid)) {
+			// Opportunistic GC: the owning pi process is gone; gondolin's own
+			// session gc may not have run yet. Harmless if it races a live session
+			// whose entry was rewritten (the write wins over this rm).
+			dead.push(unregisterSessionEntry(entry.info.id));
+			continue;
+		}
+		if (!coversHostPath(entry.info, localCwd)) continue;
+		// A custom guest workspace cannot be shared (guestToHost maps under
+		// info.guestWorkspace while children generate host-identical paths).
+		if (entry.info.guestWorkspace !== entry.info.hostCwd) continue;
+		const depth = entry.info.hostCwd.length;
+		const createdAt = Date.parse(entry.createdAt ?? "") || 0;
+		if (!best || depth > best.depth || (depth === best.depth && createdAt > best.createdAt)) {
+			best = { info: entry.info, depth, createdAt };
+		}
+	}
+	await Promise.allSettled(dead);
+	return best?.info;
 }
 
 export function parseSessionEnv(): ParentSessionInfo | undefined {
@@ -528,7 +682,17 @@ export async function tryClientSession(
 ): Promise<
 	{ vm: ClientVm; info: ParentSessionInfo; reason?: undefined } | { vm: undefined; info?: undefined; reason?: string }
 > {
-	const info = parseSessionEnv();
+	let info = parseSessionEnv();
+	if (!info) {
+		// Children spawned in a fresh environment (terminal-multiplexer panes)
+		// never see the exported env vars; discover the parent via the file
+		// registry instead.
+		info = await findParentFromRegistry(localCwd);
+		if (info) {
+			process.env[SESSION_ENV] = info.id;
+			process.env[SESSION_INFO_ENV] = JSON.stringify(info);
+		}
+	}
 	if (!info) return { vm: undefined, reason: undefined };
 	if (!coversHostPath(info, localCwd)) {
 		return {

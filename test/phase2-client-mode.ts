@@ -14,16 +14,22 @@ import path from "node:path";
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pig-client-"));
 process.env.GONDOLIN_SESSIONS_DIR = path.join(tmp, "sessions");
 fs.mkdirSync(process.env.GONDOLIN_SESSIONS_DIR, { recursive: true });
+process.env["GONDOLIN_OCI_REGISTRY_DIR"] = path.join(tmp, "registry");
 
 const {
 	ClientVm,
 	SESSION_ENV,
 	SESSION_INFO_ENV,
+	REGISTRY_DIR_ENV,
 	coversHostPath,
 	exportSessionEnv,
+	findParentFromRegistry,
 	guestToHost,
 	parseSessionEnv,
+	registerSessionEntry,
+	registryDir,
 	tryClientSession,
+	unregisterSessionEntry,
 } = await import("../client-mode.ts");
 
 const failures: string[] = [];
@@ -67,6 +73,47 @@ const info = {
 	shellPath: "/bin/bash",
 	imageNote: " OCI image: test:latest (cached).",
 };
+
+// --- registry discovery (mux-pane children have no inherited env) ---------
+check("registryDir: env override", registryDir(), path.join(tmp, "registry"));
+// dead-pid entry is skipped
+fs.mkdirSync(registryDir(), { recursive: true });
+fs.writeFileSync(
+	path.join(registryDir(), "deadbeef-0000-0000-0000-000000000000.json"),
+	JSON.stringify({ info: { ...info, id: "deadbeef-0000-0000-0000-000000000000", hostCwd: path.join(tmp, "repo2") }, pid: 1, createdAt: new Date().toISOString() }),
+);
+check("findParentFromRegistry: dead pid skipped", await findParentFromRegistry(path.join(tmp, "repo2")), undefined);
+// live entry covering cwd is found even with env vars cleared
+delete process.env[SESSION_ENV];
+delete process.env[SESSION_INFO_ENV];
+check("findParentFromRegistry: no entry yet", await findParentFromRegistry(hostCwd), undefined);
+await registerSessionEntry(info);
+check("findParentFromRegistry: found", (await findParentFromRegistry(hostCwd))?.id, info.id);
+check("findParentFromRegistry: subdir covered", (await findParentFromRegistry(path.join(hostCwd, "sub")))?.id, info.id);
+check("findParentFromRegistry: uncovered cwd", await findParentFromRegistry(os.tmpdir()), undefined);
+// custom guest workspace entries are not shareable
+const customWsInfo = { ...info, id: "99999999-8888-7777-6666-555555555555", guestWorkspace: "/workspace" };
+await registerSessionEntry(customWsInfo);
+fs.mkdirSync(path.join(tmp, "repo-custom-ws"), { recursive: true });
+fs.writeFileSync(
+	path.join(registryDir(), "55555555-4444-3333-2222-111111111111.json"),
+	JSON.stringify({
+		info: { ...info, id: "55555555-4444-3333-2222-111111111111", hostCwd: path.join(tmp, "repo-custom-ws"), guestWorkspace: "/workspace" },
+		pid: process.pid,
+		createdAt: new Date().toISOString(),
+	}),
+);
+check(
+	"findParentFromRegistry: custom guest workspace skipped",
+	(await findParentFromRegistry(path.join(tmp, "repo-custom-ws")))?.id,
+	undefined,
+);
+await unregisterSessionEntry(customWsInfo.id);
+fs.rmSync(path.join(registryDir(), "55555555-4444-3333-2222-111111111111.json"), { force: true });
+await unregisterSessionEntry(info.id);
+check("findParentFromRegistry: after unregister", await findParentFromRegistry(hostCwd), undefined);
+// restore env-based state for the remaining checks below
+exportSessionEnv(info);
 
 // --- env handoff ----------------------------------------------------------
 delete process.env[SESSION_ENV];
@@ -197,6 +244,17 @@ check("tryClientSession: uncovered cwd", result.vm, undefined);
 const attached = await tryClientSession(hostCwd);
 check("tryClientSession: attached", attached.vm !== undefined, true);
 check("tryClientSession: info id", attached.info?.id, info.id);
+
+// registry discovery also flows through tryClientSession without env vars
+// (mux-pane children): the fake session is registered + socket alive by now.
+delete process.env[SESSION_ENV];
+delete process.env[SESSION_INFO_ENV];
+await registerSessionEntry(info);
+const registryAttached = await tryClientSession(hostCwd);
+check("tryClientSession: registry attach", registryAttached.vm !== undefined, true);
+check("tryClientSession: registry attach id", registryAttached.info?.id, info.id);
+await unregisterSessionEntry(info.id);
+exportSessionEnv(info);
 
 // --- exec over the session IPC ---------------------------------------------
 const clientVm = attached.vm!;
